@@ -8,12 +8,28 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
 #include <vector>
 
 namespace {
+
+struct RunProf {
+  long calls = 0;
+  double acopy = 0, async = 0, runobj = 0, wait = 0, csync = 0;
+};
+
+RunProf& run_prof() {
+  static RunProf p;
+  return p;
+}
+
+bool run_prof_enabled() {
+  static const bool enabled = std::getenv("NPU_RAG_PROFILE") != nullptr;
+  return enabled;
+}
 
 std::vector<char> read_file_bytes(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
@@ -193,6 +209,21 @@ bool NpuUnifiedCtx::add_weight(const int8_t* data, size_t bytes, int K, int N,
 
 bool NpuUnifiedCtx::run(int instr_index, NpuWeightHandle w, const int8_t* A, int32_t* C_out,
                         int M, int K, int N, double* npu_ms, std::string& err) {
+  const int32_t* view = nullptr;
+  if (!run_view(instr_index, w, A, &view, M, K, N, npu_ms, err)) return false;
+  const size_t c_sz = static_cast<size_t>(M) * static_cast<size_t>(N) * sizeof(int32_t);
+  std::memcpy(C_out, view, c_sz);
+  return true;
+}
+
+bool NpuUnifiedCtx::run_view(int instr_index, NpuWeightHandle w, const int8_t* A,
+                             const int32_t** C_view, int M, int K, int N, double* npu_ms,
+                             std::string& err) {
+  if (!C_view) {
+    err = "run_view: null C_view";
+    return false;
+  }
+  *C_view = nullptr;
   if (!impl_) {
     err = "npu ctx not created";
     return false;
@@ -222,11 +253,25 @@ bool NpuUnifiedCtx::run(int instr_index, NpuWeightHandle w, const int8_t* A, int
     return false;
   }
   try {
+    using clk = std::chrono::high_resolution_clock;
+    const bool prof = run_prof_enabled();
+    RunProf& rp = run_prof();
+    auto t = clk::now();
     // The unified kernel overwrites every element of C[M,N] (each active core
     // zeroes its L1 accumulator, accumulates over K, then drains C), so no C
     // pre-zeroing / TO_DEVICE sync is needed; only the A input is uploaded.
     std::memcpy(p.a_map, A, a_sz);
+    if (prof) {
+      auto n = clk::now();
+      rp.acopy += std::chrono::duration<double, std::milli>(n - t).count();
+      t = n;
+    }
     p.bo_a->sync(XCL_BO_SYNC_BO_TO_DEVICE, a_sz, 0);
+    if (prof) {
+      auto n = clk::now();
+      rp.async += std::chrono::duration<double, std::milli>(n - t).count();
+      t = n;
+    }
 
     Impl::Instr& in = p.instrs[static_cast<size_t>(instr_index)];
     xrt::run run(*p.kernel);
@@ -236,12 +281,20 @@ bool NpuUnifiedCtx::run(int instr_index, NpuWeightHandle w, const int8_t* A, int
     run.set_arg(3, *p.bo_a);
     run.set_arg(4, *wb.bo);
     run.set_arg(5, *p.bo_c);
-    auto t0 = std::chrono::high_resolution_clock::now();
+    if (prof) {
+      auto n = clk::now();
+      rp.runobj += std::chrono::duration<double, std::milli>(n - t).count();
+      t = n;
+    }
+    const auto t_start = clk::now();
     run.start();
     auto state = run.wait(10000);
-    auto t1 = std::chrono::high_resolution_clock::now();
+    const auto t_end = clk::now();
+    if (prof) {
+      rp.wait += std::chrono::duration<double, std::milli>(t_end - t).count();
+    }
     if (npu_ms) {
-      *npu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      *npu_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
     }
     if (state != ERT_CMD_STATE_COMPLETED) {
       char msg[128];
@@ -250,8 +303,25 @@ bool NpuUnifiedCtx::run(int instr_index, NpuWeightHandle w, const int8_t* A, int
       err = msg;
       return false;
     }
+    if (prof) {
+      t = clk::now();
+    }
     p.bo_c->sync(XCL_BO_SYNC_BO_FROM_DEVICE, c_sz, 0);
-    std::memcpy(C_out, p.c_map, c_sz);
+    if (prof) {
+      auto n = clk::now();
+      rp.csync += std::chrono::duration<double, std::milli>(n - t).count();
+      ++rp.calls;
+      if (rp.calls % 112 == 0) {
+        const double inv = 1.0 / 112.0;
+        std::fprintf(stderr,
+                     "[npu-prof] avg ms/launch over 112: acopy=%.4f async=%.4f "
+                     "runobj=%.4f startwait=%.4f csync=%.4f\n",
+                     rp.acopy * inv, rp.async * inv, rp.runobj * inv, rp.wait * inv,
+                     rp.csync * inv);
+        rp = RunProf();
+      }
+    }
+    *C_view = p.c_map;
     return true;
   } catch (const std::exception& e) {
     err = std::string("run: ") + e.what();

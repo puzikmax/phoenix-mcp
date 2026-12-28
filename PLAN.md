@@ -29,6 +29,15 @@
 > реранкера, автостарт с `--reranker-dir`, реранкер отделён от `MODEL_SPECS`
 > (`RERANKER_SPECS`); `verify_reranker.py`, `verify_mcp_rerank.py` и регрессия
 > `verify_mcp_hybrid.py` — PASS, 46 тестов. Замеры — в `docs/RESULTS.md`.
+> Этап 2.6 реализован: ускорение реранка без изменения качества/поведения — кернел v2
+> (`gemm_i8_qwen3.py`: динамический RTP-план воркера `[MODE, tile_count, n_blocks, K_div_k, BM]`,
+> BM=1 для M=64 / BM=4 для M=256 и M=512 с переиспользованием B на 4 M-тайла, interleaved
+> N-тайлы, тот же 6-буферный ABI / один PDI / 12 режимов / один `hw_context`; strict exact
+> `ones`+`full`, `max_abs_diff=0`; xclbin 298 725→80 853 Б, сумма M=512 на слой 7.91→6.81 мс,
+> −14%) и второй раунд host-оптимизаций (AVX2 exp/SiLU/softmax/SwiGLU+amax, `dot4x2_qk`,
+> zero-copy C). Итог: `/rerank` 20×512 total 6.52→5.33 с (−18.3%, NPU −10.2%, host −33.8%),
+> MCP roundtrip с реранком 1.81→1.44 с (−20.6%); `verify_qwen3.py`, `verify_reranker.py`,
+> `verify_mcp_rerank.py`, `verify_mcp_hybrid.py`, `verify_search.py` — PASS, 46 тестов.
 
 ## Зафиксированные решения
 
@@ -213,10 +222,10 @@ phoenix-mcp/
    - 4 GEMM на слой (fused QKV, O, up, down) → 48 запусков на M-вариант;
    - сверка: косинус эмбеддингов и recall@5 против fp32-эталона.
 2. **Qwen3-Embedding-0.6B** (28 слоёв, hidden 1024, FFN 3072, GQA 16/8, RoPE, causal, last-token pooling, 1024d) — продакшн (реализован, этап 2.3):
-   - свой unified-кернел `gemm_i8_qwen3.py`: формы QKV(1024,4096), O(2048,1024), GATEUP(1024,6144), DOWN(3072,1024), тайл 64×64×32, 12 режимов;
+   - свой unified-кернел `gemm_i8_qwen3.py`: формы QKV(1024,4096), O(2048,1024), GATEUP(1024,6144), DOWN(3072,1024), тайл 64×64×32, 12 режимов; с этапа 2.6 — v2 с динамическим RTP-планом воркера и BM=4 для M=256/512 (переиспользование B на 4 M-тайла, компактные rank-4/5 taps);
    - 112 весовых int8 BO (~440 МБ), загрузка/старт ~1.7 с; forward 112 GEMM на запрос (28 слоёв × 4 формы);
-   - host-часть: BF16 safetensors → fp32, RMSNorm, per-head Q/K RMSNorm, RoPE theta=1e6, causal GQA attention (AVX2), SwiGLU, last-token pool, L2; инструкция query-эмбеддинга на стороне Python;
-   - точность: cosine 0.966–0.989 к fp32-эталону (основная потеря — per-row int8 активаций, веса почти не теряют); top-1 retrieval совпадает;
+   - host-часть: BF16 safetensors → fp32, RMSNorm, per-head Q/K RMSNorm, RoPE theta=1e6, causal GQA attention (AVX2), SwiGLU, last-token pool, L2; инструкция query-эмбеддинга на стороне Python; с этапа 2.6 — быстрые AVX2 exp/softmax/SiLU, fused amax-квантизация, `dot4x2_qk`, zero-copy C (`run_view`);
+   - точность: cosine 0.969–0.990 к fp32-эталону (основная потеря — per-row int8 активаций, веса почти не теряют); top-1 retrieval совпадает;
    - CPU-доля: attention при чанке 256 токенов ~15 GFLOP на чанк (для e5-small ~1.2 GFLOP); замеры в `docs/RESULTS.md`.
 3. **Qwen3-Reranker-0.6B** — тот же движок (реализован, этап 2.5):
    - скор по yes/no-логитам последней позиции (`yes=9693`, `no=2152`, `sigmoid(yes−no)`), шаблон пары «instruction/query/document» (prefix 39 + body ≤ `max_tokens−48` + suffix 9) на стороне Python;
@@ -242,7 +251,8 @@ phoenix-mcp/
 
 | Риск | Мера |
 |---|---|
-| CPU-доля attention у Qwen3-0.6B | оптимизировано в 2.5: AVX2 + постоянный ThreadPool (403 токена: host 981→102 мс, total 1206→315 мс; 512-токенные чанки 0.59→3.00 chunks/s); NPU-кернел attention — вне объёма |
+| CPU-доля attention у Qwen3-0.6B | оптимизировано в 2.5: AVX2 + постоянный ThreadPool (403 токена: host 981→102 мс, total 1206→315 мс; 512-токенные чанки 0.59→3.00 chunks/s); в 2.6 — быстрые AVX2 exp/SiLU/softmax, `dot4x2_qk`, fused amax-квантизация (20×512 host 2.25→1.49 с, attention ~0.83 с); NPU-кернел attention — вне объёма |
+| Размер программы/BD кернела Qwen3 при 12 режимах | в 2.6 — единый воркер на все 12 режимов с динамическим RTP-планом `[MODE, tile_count, n_blocks, K_div_k, BM]` (xclbin 299→81 КБ, worker PDI одинаков, diff метаданных ≤69 Б); v3 с предупакованным B собран/проверен, но медленнее v2 (M512 6.87 vs 6.81 мс, M256 4.44 vs 3.80 мс) и отвергнут |
 | 105 µs dispatch floor | минимум запусков: fused QKV, fused gate+up, батч по токенам; мерить kernel-only и e2e раздельно; для запроса M=32/64 — паддинг почти бесплатен (веса 22–440 МБ) |
 | Переиспользование веса в GEMM | старт m=64/n=32/k=64; double buffering A и B; C в L1 на весь K-цикл; m=128/n=64 — только после замеров |
 | Лимит AIE2: 16 BD на канал, 64 КБ DM | стартовый тайл ~20 КБ DM и 5 BD (2A+2B+1C); бюджет DM/BD проверяется до увеличения тайла |
@@ -261,4 +271,5 @@ phoenix-mcp/
 3. Этап 2.2: движок/демон + e5-small (prepack, forward, сверка с fp32).
 4. Этап 2.3: Qwen3-Embedding-0.6B — **сделан** (кернел + движок + верификация/замеры).
 5. Этап 2.4: интеграция эмбеддингов в MCP (гибридный поиск) — **сделан** (`/search`, sidecar, RRF, автостарт, `verify_mcp_hybrid.py` PASS для e5 и Qwen3).
-6. Этап 2.5: оптимизация host-части Qwen3 (AVX2 + ThreadPool) и `Qwen3-Reranker-0.6B` + реранк-стадия в `rag_search` — **сделан** (`verify_reranker.py`, `verify_mcp_rerank.py` PASS, замеры в `docs/RESULTS.md`; 46 тестов OK). Все подэтапы 2.1–2.5 закрыты.
+6. Этап 2.5: оптимизация host-части Qwen3 (AVX2 + ThreadPool) и `Qwen3-Reranker-0.6B` + реранк-стадия в `rag_search` — **сделан** (`verify_reranker.py`, `verify_mcp_rerank.py` PASS, замеры в `docs/RESULTS.md`; 46 тестов OK).
+7. Этап 2.6: ускорение реранка (кернел v2 с динамическим RTP/BM=4 + второй раунд host-оптимизаций) — **сделан** (strict exact `ones`+`full`, `max_abs_diff=0`; `/rerank` 20×512 6.52→5.33 с, MCP roundtrip −20.6%; все verify-скрипты и 46 тестов PASS; замеры в `docs/RESULTS.md`). Все подэтапы 2.1–2.6 закрыты.

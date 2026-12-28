@@ -59,6 +59,9 @@ m = 64
 k = 64
 n = 32
 
+# Max M-tile block held concurrently per core (depth of A/C endpoint buffers).
+BM_MAX = 4
+
 M_VARIANTS = (64, 256, 512)
 SHAPES = (
     (1024, 4096),  # fused QKV: 16*128 Q + 8*128 K + 8*128 V
@@ -78,58 +81,25 @@ def mode_geometry(mode: int) -> dict:
     M, K, N = MODE_TABLE[mode]
     assert M % m == 0 and K % k == 0 and N % n == 0
     N_div_n = N // n
-    assert N_div_n >= 1
-    tiles_base = N_div_n // N_CORES
-    tiles_extra = N_div_n % N_CORES
-    assert tiles_extra % ROWS_PER_COL == 0, (
-        f"mode {mode}: N/n={N_div_n} leaves partial columns for extra tiles"
+    assert N_div_n % N_CORES == 0, (
+        f"mode {mode}: N/n={N_div_n} is not divisible by {N_CORES} cores"
     )
-    tile_ranges = []
-    start = 0
-    for core in range(N_CORES):
-        count = tiles_base + (1 if core < tiles_extra else 0)
-        tile_ranges.append((start, start + count))
-        start += count
-    assert start == N_div_n
-    active_cores = [c for c in range(N_CORES) if tile_ranges[c][1] > tile_ranges[c][0]]
-    active_cols = sorted({c // ROWS_PER_COL for c in active_cores})
-    max_tiles_by_col = {}
-    for col in active_cols:
-        counts = [
-            tile_ranges[col * ROWS_PER_COL + row][1]
-            - tile_ranges[col * ROWS_PER_COL + row][0]
-            for row in range(ROWS_PER_COL)
-        ]
-        assert len(set(counts)) == 1, "column rows must own equal tile counts"
-        max_tiles_by_col[col] = counts[0]
+    n_tiles = N_div_n // N_CORES
+    M_div_m = M // m
+    bm = 4 if M_div_m % 4 == 0 else (2 if M_div_m % 2 == 0 else 1)
     return {
         "M": M,
         "K": K,
         "N": N,
-        "M_div_m": M // m,
+        "M_div_m": M_div_m,
+        "BM": bm,
         "K_div_k": K // k,
-        "tile_ranges": tile_ranges,
-        "active_cols": active_cols,
-        "max_tiles_by_col": max_tiles_by_col,
+        "n_tiles": n_tiles,
+        "active_cols": list(range(N_COLS)),
     }
 
 
 GEOM = [mode_geometry(mode) for mode in range(N_MODES)]
-
-
-def _acquire_loop_emit(of_a, of_b, of_c, zero, matmul, M_div_m, K_div_k, n_tiles):
-    """Emit the FIFO acquire/compute/release loops with static bounds."""
-    for _ in range_(M_div_m) if M_div_m > 1 else range(1):
-        for _ in range_(n_tiles) if n_tiles > 1 else range(1):
-            elem_out = of_c.acquire(1)
-            zero(elem_out)
-            for _ in range_(K_div_k) if K_div_k > 1 else range(1):
-                elem_in_a = of_a.acquire(1)
-                elem_in_b = of_b.acquire(1)
-                matmul(elem_in_a, elem_in_b, elem_out)
-                of_a.release(1)
-                of_b.release(1)
-            of_c.release(1)
 
 
 @iron.jit
@@ -176,7 +146,7 @@ def gemm_i8_qwen3(
             name=f"memA_col{col}", to_stream=dims.A, tile=Tile(col, 1)
         )
         for row in range(ROWS_PER_COL):
-            a_mem[col * ROWS_PER_COL + row] = mem_a.cons()
+            a_mem[col * ROWS_PER_COL + row] = mem_a.cons(depth=BM_MAX)
 
     c_groups = [
         [col * ROWS_PER_COL + row for row in range(ROWS_PER_COL)]
@@ -189,6 +159,7 @@ def gemm_i8_qwen3(
         host_fifo = ObjectFifo(c_l2_ty, name=f"outC_col{col}", to_stream=dims.C)
         subfifos = host_fifo.prod().join(
             [m * n * i for i in range(g)],
+            depths=[BM_MAX] * g,
             obj_types=[c_ty] * g,
             names=[f"C_col{col}_row{row}" for row in range(g)],
             tile=Tile(col, 1),
@@ -224,31 +195,41 @@ def gemm_i8_qwen3(
             )
             ctrl_bufs.append(ctrl)
 
-            # Static per-core plan: (mode, n_tiles, M_div_m, K_div_k) only for
-            # modes where this core is active (inactive columns skip the body).
-            plan = []
-            for mi in range(N_MODES):
-                g = GEOM[mi]
-                lo, hi = g["tile_ranges"][core]
-                n_tiles = hi - lo
-                if n_tiles > 0:
-                    plan.append((mi, n_tiles, g["M_div_m"], g["K_div_k"]))
-
-            def core_fn(
-                of_a, of_b, of_c, zero, matmul, ctrl_buf, barrier_arg, plan=plan
-            ):
+            def core_fn(of_a, of_b, of_c, zero, matmul, ctrl_buf, barrier_arg):
                 barrier_arg.wait_for_value(1)
-                mode = ctrl_buf[0]
+                n_tiles = ctrl_buf[1]
+                n_blocks = ctrl_buf[2]
+                K_div_k = ctrl_buf[3]
+                bm = ctrl_buf[4]
                 barrier_arg.release_with_value(1)
-                for mi, n_tiles, M_div_m, K_div_k in plan:
-                    cond = arith.cmpi(
-                        arith.CmpIPredicate.eq, mode, constant(mi, T.i32())
-                    )
-                    with if_(cond):
-                        _acquire_loop_emit(
-                            of_a, of_b, of_c, zero, matmul,
-                            M_div_m, K_div_k, n_tiles,
-                        )
+                cond1 = arith.cmpi(arith.CmpIPredicate.eq, bm, constant(1, T.i32()))
+                with if_(cond1):
+                    for _ in range_(0, n_blocks):
+                        for _ in range_(0, n_tiles):
+                            elem_out = of_c.acquire(1)
+                            zero(elem_out)
+                            for _ in range_(0, K_div_k):
+                                elem_in_a = of_a.acquire(1)
+                                elem_in_b = of_b.acquire(1)
+                                matmul(elem_in_a, elem_in_b, elem_out)
+                                of_a.release(1)
+                                of_b.release(1)
+                            of_c.release(1)
+                cond4 = arith.cmpi(arith.CmpIPredicate.eq, bm, constant(4, T.i32()))
+                with if_(cond4):
+                    for _ in range_(0, n_blocks):
+                        for _ in range_(0, n_tiles):
+                            outs = of_c.acquire(4)
+                            for j in range(4):
+                                zero(outs[j])
+                            for _ in range_(0, K_div_k):
+                                elem_in_b = of_b.acquire(1)
+                                ins = of_a.acquire(4)
+                                for j in range(4):
+                                    matmul(ins[j], elem_in_b, outs[j])
+                                of_a.release(4)
+                                of_b.release(1)
+                            of_c.release(4)
 
             workers.append(
                 Worker(
@@ -271,52 +252,75 @@ def gemm_i8_qwen3(
     g = GEOM[MODE]
     M, K, N = g["M"], g["K"], g["N"]
     M_div_m = g["M_div_m"]
+    BM = g["BM"]
+    assert BM in (1, 4), f"unsupported BM={BM}"
+    n_blocks = M_div_m // BM
     K_div_k = g["K_div_k"]
     active_cols = g["active_cols"]
-    max_tiles_by_col = g["max_tiles_by_col"]
-    tile_ranges = g["tile_ranges"]
+    count = g["n_tiles"]
+    tile_counts = [count] * N_CORES
     A_tiles = TensorAccessPattern.full((M, K)).tile((m, k))
 
+    # N-tile ownership is interleaved across the 4 core rows of each column:
+    # (col, row, nt) -> tile col*4*count + nt*4 + row.  That keeps each row's
+    # four N tiles adjacent in the B token (rank-4 tap -> 1 BD) and lets the
+    # joined C stream be drained with a compact rank-5 tap.
+
     def b_group_tap(col):
-        first = col * ROWS_PER_COL
-        starts = [tile_ranges[first + row][0] for row in range(ROWS_PER_COL)]
-        count = tile_ranges[first][1] - tile_ranges[first][0]
         return TensorAccessPattern(
             (N, K),
-            starts[0] * n * K,
-            [count, K_div_k, ROWS_PER_COL, n, k],
-            [n * K, k, count * n * K, K, 1],
+            col * ROWS_PER_COL * count * n * K,
+            [count, K_div_k, ROWS_PER_COL * n, k],
+            [ROWS_PER_COL * n * K, k, K, 1],
         )
 
-    def c_group_tap(group, tile_row):
-        starts = [tile_ranges[cor][0] for cor in group]
-        count = tile_ranges[group[0]][1] - tile_ranges[group[0]][0]
-        spacing = starts[1] - starts[0] if len(group) > 1 else 0
+    def a_block_tap(nb):
+        if BM == 1:
+            return A_tiles[nb]
+        return TensorAccessPattern(
+            (M, K),
+            nb * BM * m * K,
+            [K_div_k, BM, m, k],
+            [k, m * K, K, 1],
+        )
+
+    def c_block_tap(col, nb):
+        base = nb * BM * m * N + col * ROWS_PER_COL * count * n
+        if BM == 1:
+            return TensorAccessPattern(
+                (M, N),
+                base,
+                [count, ROWS_PER_COL, m, n],
+                [ROWS_PER_COL * n, n, N, 1],
+            )
         return TensorAccessPattern(
             (M, N),
-            tile_row * m * N + starts[0] * n,
-            [count, len(group), m, n],
-            [n, spacing * n, N, 1],
+            base,
+            [count, BM, ROWS_PER_COL, m, n],
+            [ROWS_PER_COL * n, m * N, n, N, 1],
         )
 
     def sequence(A, B, C, a_hs, b_hs, c_hs):
-        for b in ctrl_bufs:
+        for core, b in enumerate(ctrl_bufs):
             b[0] = MODE
+            b[1] = tile_counts[core]
+            b[2] = n_blocks
+            b[3] = K_div_k
+            b[4] = BM
         barrier.set(1)
-        for tile_row in range(M_div_m):
+        for nb in range(n_blocks):
             tg = TaskGroup()
             for col in active_cols:
                 a_hs[col].fill(
                     A,
-                    tap=A_tiles[tile_row].repeat(max_tiles_by_col[col]),
+                    tap=a_block_tap(nb).repeat(count),
                     group=tg,
+                    wait=True,
                 )
             for col in active_cols:
-                b_hs[col].fill(B, tap=b_group_tap(col), group=tg)
+                b_hs[col].fill(B, tap=b_group_tap(col), group=tg, wait=True)
             for col in active_cols:
-                c_hs[col].drain(
-                    C, tap=c_group_tap(c_groups[col], tile_row), group=tg, wait=True
-                )
+                c_hs[col].drain(C, tap=c_block_tap(col, nb), group=tg, wait=True)
             tg.finish()
 
     rt = Runtime(

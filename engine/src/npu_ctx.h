@@ -41,6 +41,12 @@ class NpuUnifiedCtx {
   bool run(int instr_index, NpuWeightHandle w, const int8_t* A, int32_t* C_out, int M, int K,
            int N, double* npu_ms, std::string& err);
 
+  // Same as run(), but returns a host view of the synced C BO instead of
+  // copying it into C_out. The view stays valid only until the next
+  // run()/run_view() call on this context.
+  bool run_view(int instr_index, NpuWeightHandle w, const int8_t* A, const int32_t** C_view,
+                int M, int K, int N, double* npu_ms, std::string& err);
+
   int num_instr() const;
   int num_weights() const;
   size_t weight_bytes() const;

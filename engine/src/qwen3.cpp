@@ -103,6 +103,36 @@ inline float hsum256_ps(__m256 v) {
   return _mm_cvtss_f32(sum);
 }
 
+inline float hmax256_ps(__m256 v) {
+  __m128 m = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+  m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+  m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+  return _mm_cvtss_f32(m);
+}
+
+// Vectorized exp(x) for float lanes (AVX2, ~1e-7 rel. error on the clamped
+// range). Used for softmax and SiLU where the argument is bounded well inside
+// [-87, 88] after the max subtraction / abs folding below.
+inline __m256 exp256_ps(__m256 x) {
+  x = _mm256_max_ps(_mm256_set1_ps(-87.0f), _mm256_min_ps(_mm256_set1_ps(88.0f), x));
+  const __m256 fx = _mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f));
+  const __m256 z =
+      _mm256_round_ps(fx, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fnmadd_ps(z, _mm256_set1_ps(0.693359375f), x);
+  r = _mm256_fnmadd_ps(z, _mm256_set1_ps(-2.12194440e-4f), r);
+  __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+  p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+  __m256i e = _mm256_cvtps_epi32(z);
+  e = _mm256_add_epi32(e, _mm256_set1_epi32(127));
+  e = _mm256_slli_epi32(e, 23);
+  return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+}
+
 void rmsnorm_row_to(const float* x, int dim, const float* w, float eps, float* out) {
   __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
   __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
@@ -164,22 +194,7 @@ inline float silu(float x) {
 }
 
 // Symmetric int8 per-row quantization: q = round(x / (amax/127)), scale = amax/127.
-void quantize_row(const float* row, int K, int8_t* out, float& scale) {
-  const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
-  __m256 vmax = _mm256_setzero_ps();
-  int k = 0;
-  for (; k + 8 <= K; k += 8) {
-    const __m256 v = _mm256_and_ps(_mm256_loadu_ps(row + k), absmask);
-    vmax = _mm256_max_ps(vmax, v);
-  }
-  __m128 m = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
-  m = _mm_max_ps(m, _mm_movehl_ps(m, m));
-  m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
-  float amax = _mm_cvtss_f32(m);
-  for (; k < K; ++k) {
-    const float a = std::fabs(row[k]);
-    if (a > amax) amax = a;
-  }
+void quantize_row_with_amax(const float* row, int K, float amax, int8_t* out, float& scale) {
   scale = amax / 127.0f;
   const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
   const __m256 vinv = _mm256_set1_ps(inv);
@@ -206,6 +221,22 @@ void quantize_row(const float* row, int K, int8_t* out, float& scale) {
     else if (v < -127) v = -127;
     out[i] = static_cast<int8_t>(v);
   }
+}
+
+void quantize_row(const float* row, int K, int8_t* out, float& scale) {
+  const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  __m256 vmax = _mm256_setzero_ps();
+  int k = 0;
+  for (; k + 8 <= K; k += 8) {
+    const __m256 v = _mm256_and_ps(_mm256_loadu_ps(row + k), absmask);
+    vmax = _mm256_max_ps(vmax, v);
+  }
+  float amax = hmax256_ps(vmax);
+  for (; k < K; ++k) {
+    const float a = std::fabs(row[k]);
+    if (a > amax) amax = a;
+  }
+  quantize_row_with_amax(row, K, amax, out, scale);
 }
 
 // out[i] = (float)acc[i] * sa * sc[i]
@@ -249,8 +280,11 @@ void swiglu_quant_row(const int32_t* acc, float sa, const float* sc, int F, int8
                       float& scale) {
   alignas(32) float row[kFfnDim];
   const __m256 vsa = _mm256_set1_ps(sa);
+  const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  const __m256 zero = _mm256_setzero_ps();
+  const __m256 one = _mm256_set1_ps(1.0f);
+  __m256 vmax = zero;
   int n = 0;
-  alignas(32) float gv[8], uv[8];
   for (; n + 8 <= F; n += 8) {
     __m256 g = _mm256_cvtepi32_ps(
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(acc + n)));
@@ -258,16 +292,26 @@ void swiglu_quant_row(const int32_t* acc, float sa, const float* sc, int F, int8
     __m256 u = _mm256_cvtepi32_ps(
         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(acc + F + n)));
     u = _mm256_mul_ps(_mm256_mul_ps(u, vsa), _mm256_loadu_ps(sc + F + n));
-    _mm256_store_ps(gv, g);
-    _mm256_store_ps(uv, u);
-    for (int q = 0; q < 8; ++q) row[n + q] = silu(gv[q]) * uv[q];
+    // Stable SiLU: g >= 0 ? g/(1+exp(-g)) : g*exp(g)/(1+exp(g)).
+    const __m256 absg = _mm256_and_ps(g, absmask);
+    const __m256 e = exp256_ps(_mm256_sub_ps(zero, absg));
+    const __m256 denom = _mm256_add_ps(one, e);
+    const __m256 ge0 = _mm256_cmp_ps(g, zero, _CMP_GE_OQ);
+    const __m256 numer = _mm256_blendv_ps(_mm256_mul_ps(g, e), g, ge0);
+    const __m256 y = _mm256_mul_ps(_mm256_div_ps(numer, denom), u);
+    _mm256_store_ps(row + n, y);
+    vmax = _mm256_max_ps(vmax, _mm256_and_ps(y, absmask));
   }
+  float amax = hmax256_ps(vmax);
   for (; n < F; ++n) {
     const float gate = static_cast<float>(acc[n]) * sa * sc[n];
     const float up = static_cast<float>(acc[F + n]) * sa * sc[F + n];
-    row[n] = silu(gate) * up;
+    const float y = silu(gate) * up;
+    row[n] = y;
+    const float a = std::fabs(y);
+    if (a > amax) amax = a;
   }
-  quantize_row(row, F, out, scale);
+  quantize_row_with_amax(row, F, amax, out, scale);
 }
 
 // Decodes a BF16/F32 tensor row-major into fp32 `tmp`, then quantizes per row.
@@ -443,6 +487,40 @@ inline void dot4_qk(const float* k, const float* q0, const float* q1, const floa
   out[3] = hsum256_ps(_mm256_add_ps(a3, b3));
 }
 
+// Eight dot products: four queries against two key rows (head_dim=128).
+// Loads 4 query + 2 key vectors per 8 FMAs (vs 8+2 per 8 FMAs in dot4_qk).
+inline void dot4x2_qk(const float* k0, const float* k1, const float* q0, const float* q1,
+                      const float* q2, const float* q3, float out0[4], float out1[4]) {
+  __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+  __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+  __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+  __m256 b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+  for (int d = 0; d < 128; d += 8) {
+    const __m256 vk0 = _mm256_loadu_ps(k0 + d);
+    const __m256 vk1 = _mm256_loadu_ps(k1 + d);
+    const __m256 vq0 = _mm256_loadu_ps(q0 + d);
+    const __m256 vq1 = _mm256_loadu_ps(q1 + d);
+    const __m256 vq2 = _mm256_loadu_ps(q2 + d);
+    const __m256 vq3 = _mm256_loadu_ps(q3 + d);
+    a0 = _mm256_fmadd_ps(vk0, vq0, a0);
+    a1 = _mm256_fmadd_ps(vk0, vq1, a1);
+    a2 = _mm256_fmadd_ps(vk0, vq2, a2);
+    a3 = _mm256_fmadd_ps(vk0, vq3, a3);
+    b0 = _mm256_fmadd_ps(vk1, vq0, b0);
+    b1 = _mm256_fmadd_ps(vk1, vq1, b1);
+    b2 = _mm256_fmadd_ps(vk1, vq2, b2);
+    b3 = _mm256_fmadd_ps(vk1, vq3, b3);
+  }
+  out0[0] = hsum256_ps(a0);
+  out0[1] = hsum256_ps(a1);
+  out0[2] = hsum256_ps(a2);
+  out0[3] = hsum256_ps(a3);
+  out1[0] = hsum256_ps(b0);
+  out1[1] = hsum256_ps(b1);
+  out1[2] = hsum256_ps(b2);
+  out1[3] = hsum256_ps(b3);
+}
+
 void apply_rope_head(float* v, int head_dim, const float* cos_t, const float* sin_t) {
   const int half = head_dim / 2;
   for (int i = 0; i < half; ++i) {
@@ -526,14 +604,22 @@ void attention_head(const float* q, const float* k, const float* v, float* out, 
       const int qi = std::min(i0 + a, L - 1);
       qrows[a] = q + static_cast<size_t>(qi) * 128;
     }
-    for (int j = 0; j < nkeys; ++j) {
+    int j = 0;
+    for (; j + 1 < nkeys; j += 2) {
+      const float* k0 = k + static_cast<size_t>(j) * 128;
+      const float* k1 = k0 + 128;
+      float d0[4], d1[4];
+      dot4x2_qk(k0, k1, qrows[0], qrows[1], qrows[2], qrows[3], d0, d1);
+      for (int a = 0; a < 4; ++a) {
+        srow[a][j] = d0[a] * scale;
+        srow[a][j + 1] = d1[a] * scale;
+      }
+    }
+    if (j < nkeys) {
       const float* kj = k + static_cast<size_t>(j) * 128;
       float dots[4];
       dot4_qk(kj, qrows[0], qrows[1], qrows[2], qrows[3], dots);
-      srow[0][j] = dots[0] * scale;
-      srow[1][j] = dots[1] * scale;
-      srow[2][j] = dots[2] * scale;
-      srow[3][j] = dots[3] * scale;
+      for (int a = 0; a < 4; ++a) srow[a][j] = dots[a] * scale;
     }
     for (int a = 0; a < 4; ++a) {
       float* sr = srow[a];
@@ -542,19 +628,37 @@ void attention_head(const float* q, const float* k, const float* v, float* out, 
         continue;
       }
       const int len = i0 + a + 1;  // causal keys 0..qi
-      float mx = -1e30f;
-      for (int j = 0; j < len; ++j) {
-        if (sr[j] > mx) mx = sr[j];
+      __m256 vmax = _mm256_set1_ps(-1e30f);
+      int kk = 0;
+      for (; kk + 8 <= len; kk += 8) {
+        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(sr + kk));
       }
-      float sum = 0.0f;
-      for (int j = 0; j < len; ++j) {
-        const float e = std::exp(sr[j] - mx);
-        sr[j] = e;
+      float mx = hmax256_ps(vmax);
+      for (; kk < len; ++kk) {
+        if (sr[kk] > mx) mx = sr[kk];
+      }
+      const __m256 vmx = _mm256_set1_ps(mx);
+      __m256 vsum = _mm256_setzero_ps();
+      kk = 0;
+      for (; kk + 8 <= len; kk += 8) {
+        const __m256 e = exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(sr + kk), vmx));
+        _mm256_storeu_ps(sr + kk, e);
+        vsum = _mm256_add_ps(vsum, e);
+      }
+      float sum = hsum256_ps(vsum);
+      for (; kk < len; ++kk) {
+        const float e = std::exp(sr[kk] - mx);
+        sr[kk] = e;
         sum += e;
       }
       const float inv = 1.0f / sum;
-      for (int j = 0; j < len; ++j) sr[j] *= inv;
-      for (int j = len; j < nkeys; ++j) sr[j] = 0.0f;
+      const __m256 vinv = _mm256_set1_ps(inv);
+      kk = 0;
+      for (; kk + 8 <= len; kk += 8) {
+        _mm256_storeu_ps(sr + kk, _mm256_mul_ps(_mm256_loadu_ps(sr + kk), vinv));
+      }
+      for (; kk < len; ++kk) sr[kk] *= inv;
+      for (; kk < nkeys; ++kk) sr[kk] = 0.0f;
     }
     const float* wptr[4] = {srow[0], srow[1], srow[2], srow[3]};
     weighted_sum4(v, wptr, nkeys, out, out_stride, i0, nq);
@@ -667,7 +771,6 @@ struct Qwen3Core {
   // head-major layout [head][kMaxM][head_dim] for contiguous attention streams.
   std::vector<float> X, Q, K, V, ctx, row, a_scale;
   std::vector<int8_t> a_i8;
-  std::vector<int32_t> c_i32;
   double npu_acc_ms = 0.0;
   // Optional stage profiler (NPU_RAG_PROFILE=1): host time per stage.
   double prof_ms[12] = {0};  // embed, pre, deq, attn, o+post, swiglu, down, final
@@ -935,7 +1038,6 @@ bool Qwen3Core::create_npu(const std::string& kdir, NpuUnifiedCtx* shared_ctx,
   row.resize(static_cast<size_t>(std::max(H, F)));
   a_scale.resize(static_cast<size_t>(kMaxM));
   a_i8.resize(static_cast<size_t>(kMaxM) * kMaxK);
-  c_i32.resize(static_cast<size_t>(kMaxM) * kMaxN);
   return true;
 }
 
@@ -1001,11 +1103,12 @@ bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, siz
     }
   };
 
+  const int32_t* cur_c = nullptr;
   auto gemm = [&](int shape, int layer, int Kdim, int Ndim) -> bool {
     double npu_ms = 0.0;
     const int mode = mode_index(vi, shape);
-    if (!npu->run(mode, layers[static_cast<size_t>(layer)].npu[shape], a_i8.data(),
-                  c_i32.data(), M, Kdim, Ndim, &npu_ms, err)) {
+    if (!npu->run_view(mode, layers[static_cast<size_t>(layer)].npu[shape], a_i8.data(),
+                       &cur_c, M, Kdim, Ndim, &npu_ms, err)) {
       err = "NPU run failed (mode " + std::to_string(mode) + ", layer " +
             std::to_string(layer) + "): " + err;
       return false;
@@ -1037,7 +1140,7 @@ bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, siz
     const int half = D / 2;
     run_rows([&](int r) {
       const float sa = a_scale[static_cast<size_t>(r)];
-      const int32_t* acc = c_i32.data() + static_cast<size_t>(r) * lw.qkv.N;
+      const int32_t* acc = cur_c + static_cast<size_t>(r) * lw.qkv.N;
       const float* ct = rope_cos.data() + static_cast<size_t>(row_pos[r]) * half;
       const float* st = rope_sin.data() + static_cast<size_t>(row_pos[r]) * half;
       for (int h = 0; h < cfg.heads; ++h) {
@@ -1103,7 +1206,7 @@ bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, siz
     tp = now_ms();
     run_rows([&](int r) {
       const float sa = a_scale[static_cast<size_t>(r)];
-      const int32_t* acc = c_i32.data() + static_cast<size_t>(r) * H;
+      const int32_t* acc = cur_c + static_cast<size_t>(r) * H;
       float* x = X.data() + static_cast<size_t>(r) * H;
       dequant_residual_add(acc, sa, lw.o.scale.data(), H, x);
       rmsnorm_quant_row(x, H, lw.post_norm_w.data(), cfg.rms_eps,
@@ -1120,7 +1223,7 @@ bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, siz
     // 4) SwiGLU + quantize (parallel over token rows), down + residual.
     const float* sc_gu = lw.gateup.scale.data();
     run_rows([&](int r) {
-      swiglu_quant_row(c_i32.data() + static_cast<size_t>(r) * (2 * F),
+      swiglu_quant_row(cur_c + static_cast<size_t>(r) * (2 * F),
                        a_scale[static_cast<size_t>(r)], sc_gu, F,
                        a_i8.data() + static_cast<size_t>(r) * F,
                        a_scale[static_cast<size_t>(r)]);
@@ -1133,7 +1236,7 @@ bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, siz
     tp = now_ms();
     const float* sc_d = lw.down.scale.data();
     run_rows([&](int r) {
-      dequant_residual_add(c_i32.data() + static_cast<size_t>(r) * H,
+      dequant_residual_add(cur_c + static_cast<size_t>(r) * H,
                            a_scale[static_cast<size_t>(r)], sc_d, H,
                            X.data() + static_cast<size_t>(r) * H);
     });

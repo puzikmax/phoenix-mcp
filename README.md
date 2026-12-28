@@ -1,0 +1,358 @@
+# npu-rag-mcp
+
+Локальный RAG для OpenCode: поиск по коду и документации workspace через MCP.
+Целевая конфигурация — эмбеддинги и реранкер на AMD Phoenix NPU (свой движок в `engine/`).
+
+**Текущий статус:**
+- **Этап 1 готов** — MCP-сервер работает в OpenCode с лексическим поиском (SQLite FTS5 / BM25).
+- **Этап 2.1 готов** — батчевый int8 GEMM-кернел на AIE2 (`m=64,n=32,k=64`) для всех форм
+  `multilingual-e5-small` (M=64/256/512) проходит strict-верификацию на NPU
+  (полная матрица, `max_abs_diff=0`), замеры — в [docs/RESULTS.md](docs/RESULTS.md).
+- **Этап 2.2 (базовая часть) готов** — единый PDI-кернел `gemm_i8_unified.py` (12 режимов
+  e5-small на одном `hw_context`, per-mode instr BO; strict `ones` + `full`, exact, смена
+  режимов ≈0 мс) и демон `npu-encoder` (`/health`, `/embed`, `/shutdown`): `multilingual-e5-small`
+  int8 GEMM на NPU + fp32 хост-часть, сверка с numpy fp32 — cosine ≥ 0.9988, PASS.
+- **Этап 2.3 готов** — `Qwen3-Embedding-0.6B` (28 слоёв, hidden 1024, GQA 16/8, RoPE,
+  last-token pooling) на том же драйвере: единый PDI-кернел `gemm_i8_qwen3.py` (12 режимов,
+  тайл 64×64×32, strict exact в `ones`/`full`), авто-детект модели по `config.json`, сверка
+  с numpy fp32 — cosine 0.966–0.989 (порог 0.95), batch==single, top-1 4/4, PASS.
+- **Этап 2.4 готов** — гибридный поиск в MCP: `POST /search` в C++ (AVX2+F16C cosine по
+  mmap fp16-sidecar, сверка с numpy-эталоном — порядок exact, score diff ≤ 5e-7), sidecar
+  `vectors.bin` + метаданные в SQLite `meta`, фоновый батчевый бэкфилл через `npu-encoder`
+  с автозапуском (один демон на машину, lock/порт), RRF BM25+vector, лексический fallback,
+  `rag_status` с покрытием/движком; `verify_mcp_hybrid.py` — PASS для e5-small и
+  Qwen3-Embedding-0.6B (замеры — в [docs/RESULTS.md](docs/RESULTS.md)).
+- **Этап 2.5 готов** — `Qwen3-Reranker-0.6B` на том же движке: общий декодер `Qwen3Core`,
+  один `hw_context` на эмбеддинг+реранкер (Qwen3), `POST /rerank` (yes/no-логиты последней
+  позиции, шаблон пары на Python-стороне, `sigmoid(yes−no)`), host-часть Qwen3 оптимизирована
+  (AVX2 + постоянный ThreadPool: long-doc host 981→102 мс, batch 12 mixed 547→74 мс);
+  в MCP `rag_search` появилась rerank-стадия (RRF top-20 → top-k, fallback на RRF/BM25,
+  path-фильтр), `verify_reranker.py` и `verify_mcp_rerank.py` — PASS, 46 unit/smoke-тестов.
+- **Самодостаточность:** движок собирается и работает без соседнего репозитория `../npu`
+  (XRT-заголовки/библиотека/DLL и рантайм `npu_xdna_bridge` вендорены в `engine/third_party/`).
+- Все подэтапы 2.1–2.5 закрыты; дальнейшие идеи (SmoothQuant-подобное сглаживание активаций,
+  длинный контекст >512) — вне текущего объёма (см. [PLAN.md](PLAN.md)).
+
+## Структура
+
+```text
+phoenix-mcp/
+  PLAN.md                      # полный план (этапы 1 и 2, верификация, риски)
+  server/npu_rag_mcp/
+    __main__.py                # точка входа MCP stdio
+    mcp.py                     # JSON-RPC (legacy): initialize, tools/list, tools/call
+    chunker.py                 # чанкинг, эвристика символов, нормализация camelCase
+    store.py                   # SQLite: files, chunks, FTS5, BM25, meta (embed_*)
+    vectors.py                 # sidecar vectors.bin (NPUVEC1): fp16-строки + chunk ids
+    embeddings.py              # EmbeddingService: фоновый бэкфилл, sync модели, /search, /rerank
+    engine_client.py           # HTTP-клиент npu-encoder + lock + автостарт демона (+reranker флаги)
+    tokenizer_client.py        # обёртка над persistent tokenizer helper (stdio JSON-lines)
+    indexer.py                 # обход workspace, фоновая инкрементальная индексация
+    search.py                  # BM25 + vector RRF + rerank, сниппеты, fallback, форматирование
+    config.py                  # пути, лимиты, env, реестры моделей (MODEL_SPECS / RERANKER_SPECS)
+  server/tokenizer_helper.py   # helper на fastflow Python: tokenizers (embed + rerank-шаблон)
+  engine/                      # C++ движок и AIE2-кернелы (этап 2)
+    CMakeLists.txt             # таргеты движка; third_party пути (без ../npu)
+    third_party/xrt/           # вендоренные XRT headers + xrt_coreutil.{lib,def,dll}
+    third_party/npu_xdna/      # вендоренный npu_xdna_bridge (для gemm_bench/ctx_probe)
+    src/embed.{h,cpp}          # выбор модели по config.json model_type (bert/qwen3)
+    src/npu_ctx.{h,cpp}        # XRT-драйвер: один hw_context, 12 instr BO, 6-арг. ABI
+    src/e5.{h,cpp}             # e5-small forward (хост-часть + NPU GEMM)
+    src/qwen3.{h,cpp}          # Qwen3Core (embed+rerank), AVX2/ThreadPool host, RMSNorm/RoPE/GQA/SwiGLU
+    src/search.{h,cpp}         # POST /search: mmap sidecar + AVX2+F16C cosine top-k
+    src/main.cpp               # демон npu-encoder: /health /embed /search /rerank /shutdown
+    src/http.{h,cpp}, json.*, safetensors.*
+    kernels/gemm_i8_unified.py # единый PDI-кернел: 12 режимов e5-small (MODE=vi*4+shape)
+    kernels/gemm_i8_qwen3.py   # единый PDI-кернел: 12 режимов Qwen3-0.6B (тайл 64x64x32)
+    kernels/gemm_i8_batched.py # standalone-кернел для замеров форм (gemm_bench)
+    kernels/build_kernels.py   # пресеты e5-small / qwen3-embedding-0.6b; unified/standalone
+    tools/unified_bench.cpp    # verify всех 12 режимов (ones+full) + замеры + switch cost
+    tools/gemm_bench.cpp       # verify (strict, полная матрица) + kernel-only/e2e замеры
+    tools/ctx_probe.cpp        # лимит hw_context и цена смены контекста
+    tools/verify_e5.py         # сверка e5-small с numpy fp32-эталоном (fastflow)
+    tools/bench_e5_http.py     # латентность e5 /embed по HTTP (median/p90)
+    tools/e5_reference.py      # numpy-эталон e5-small (без torch)
+    tools/verify_qwen3.py      # сверка Qwen3-Embedding-0.6B с fp32-эталоном
+    tools/bench_qwen3_http.py  # латентность Qwen3 /embed по HTTP (median/p90)
+    tools/qwen3_reference.py   # numpy fp32-эталон Qwen3-Embedding-0.6B
+    tools/verify_search.py     # сверка POST /search с numpy fp32 (порядок/score/ошибки) + латентность
+    tools/verify_reranker.py   # сверка POST /rerank (Qwen3-Reranker) с numpy fp32-эталоном
+    tools/qwen3_reranker_reference.py # numpy fp32-эталон реранкера (без torch)
+    tools/bench_rerank_http.py # латентность /rerank по HTTP (20 пар, длины 128..512, median/p90)
+    tools/verify_mcp_hybrid.py # сквозная проверка MCP: автостарт, бэкфилл, гибрид/RRF, path, инкремент
+    tools/verify_mcp_rerank.py # сквозная проверка MCP+reranker: shared ctx, RRF→rerank, fallback, замеры
+    tools/bench_mcp_long_chunks.py # пропускная способность бэкфилла на 512-токенных чанках
+  tests/                       # unittest: чанкер, индекс/поиск, sidecar/эмбеддинги, rerank, smoke MCP
+  docs/RESULTS.md              # результаты и замеры с квалификаторами
+```
+
+Сборка движка и кернелов (Windows, MSVC + XRT; всё нужное вендорено в `engine/third_party/`,
+соседний репозиторий `../npu` не требуется):
+
+```powershell
+# 1) Кернелы (fastflow Python; NPU_RUNTIME=xrt обязателен)
+$env:NPU_RUNTIME = 'xrt'
+& "$HOME\fastflow\Scripts\python.exe" engine\kernels\build_kernels.py --kind unified
+#   -> engine\build\kernels\gemm_i8_e5u_64x64x32.xclbin + gemm_i8_e5u_m00..m11.bin
+& "$HOME\fastflow\Scripts\python.exe" engine\kernels\build_kernels.py `
+    --preset qwen3-embedding-0.6b --kind unified
+#   -> engine\build\kernels\gemm_i8_q3u_64x64x32.xclbin + gemm_i8_q3u_m00..m11.bin
+# standalone-сборка для gemm_bench: build_kernels.py --kind standalone
+
+# 2) C++ таргеты (CMake сам копирует xrt_coreutil.dll рядом с .exe)
+cmake -S engine -B engine\build\win -G "Visual Studio 17 2022" -A x64
+cmake --build engine\build\win --config Release --target npu_encoder unified_bench gemm_bench ctx_probe
+```
+
+Запуск демона и проверка:
+
+```powershell
+# e5-small (по умолчанию)
+Start-Process engine\build\win\Release\npu-encoder.exe -ArgumentList "--port","17653"
+Invoke-WebRequest http://127.0.0.1:17653/health -UseBasicParsing | Select-Object -Expand Content
+#   contexts=1, instr_streams=12, modes=12, weight_bos=48, weight_bytes=21233664
+
+# Qwen3-Embedding-0.6B
+Start-Process engine\build\win\Release\npu-encoder.exe `
+  -ArgumentList "--model-dir","models\Qwen3-Embedding-0.6B","--port","17654"
+Invoke-WebRequest http://127.0.0.1:17654/health -UseBasicParsing | Select-Object -Expand Content
+#   dim=1024, layers=28, modes=12, weight_bos=112, weight_bytes=440401920, init_ms ~0.4-1.7 s
+#   (с реранкером: +reranker block, npu_contexts=1 при Qwen3-Embedding + Qwen3-Reranker)
+
+# сверка против numpy fp32-эталонов (tokenizers/numpy только в fastflow)
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_e5.py
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_qwen3.py --url http://127.0.0.1:17654
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_e5_http.py --iters 20
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_qwen3_http.py --url http://127.0.0.1:17654 --iters 20
+
+# POST /search: launch a daemon (as above), then:
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_search.py --url http://127.0.0.1:17653 --vectors 2000 --iters 20
+
+# Этап 2.4: MCP + автостарт демона + гибридный поиск (порт 17653 должен быть свободен;
+# скрипты сами запускают/останавливают демон и работают во временном NPU_RAG_HOME)
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_hybrid.py --model e5-small --iters 5
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_hybrid.py --model qwen3-embedding-0.6b --iters 5
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_mcp_long_chunks.py --model e5-small --chunks 16
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_mcp_long_chunks.py --model qwen3-embedding-0.6b --chunks 16
+
+# Этап 2.5: реранкер (демон с Qwen3-Embedding + Qwen3-Reranker на общем контексте)
+Start-Process engine\build\win\Release\npu-encoder.exe `
+  -ArgumentList "--model-dir","models\Qwen3-Embedding-0.6B","--reranker-dir","models\Qwen3-Reranker-0.6B","--port","17654"
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_reranker.py --url http://127.0.0.1:17654 --iters 5
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_rerank_http.py --url http://127.0.0.1:17654 --iters 3
+# POST /shutdown после проверки; сквозная проверка MCP поднимает демон сама:
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_rerank.py --iters 5
+
+# проверка всех 12 режимов кернела до тайминга (strict ones + full) + замеры
+engine\build\win\Release\unified_bench.exe --kernels-dir engine\build\kernels --iters 30
+engine\build\win\Release\unified_bench.exe --preset qwen3 --kernels-dir engine\build\kernels --iters 30
+# только верификация без тайминга: --verify-only
+
+# standalone-замер одной формы через вендоренный npu_xdna_bridge
+engine\build\win\Release\gemm_bench.exe `
+  --xclbin engine\build\kernels\gemm_i8_64x384x1152_64x64x32.xclbin `
+  --inst engine\build\kernels\gemm_i8_64x384x1152_64x64x32.bin `
+  --m 64 --k 384 --n 1152 --tile 64,64,32 --scale-mode full
+```
+
+- Демон (`/embed`): тело `{"inputs": [[token_id, ...], ...]}`; ответ содержит `dim` (384 для
+  e5-small, 1024 для Qwen3-Embedding-0.6B), `count`, `total_ms`, `npu_ms`, `host_ms`,
+  `embeddings` (L2-нормированные; e5 — mean pooling, Qwen3 — last-token pooling). Модель
+  определяется по `config.json` (`model_type`: `bert`/`qwen3`). Остановка: `POST /shutdown`.
+  `POST /search` (этап 2.4): тело `{"sidecar": "<path>", "query_input_ids": [...], "k": N}` →
+  демон эмбеддит запрос, маппит fp16-sidecar (`NPUVEC1`) и возвращает
+  `{ok, model, dim, count, k, embed_ms, npu_ms, search_ms, total_ms, results:[{id,score}]}`.
+  `POST /rerank` (этап 2.5): тело `{"inputs": [[token_id, ...], ...]}` (1..512 токенов на пару,
+  до 4096 пар; шаблон `instruction/query/document` и усечение — на стороне Python) →
+  `{ok, model, count, total_ms, npu_ms, host_ms, scores, logit_diffs}`: логиты `yes` (9693) и
+  `no` (2152) на последней позиции, `score = sigmoid(yes_logit − no_logit)`. Невалидный ввод
+  или отсутствие реранкера — 400, сбой NPU — 500.
+- **Реранкер в демоне (этап 2.5):** `Qwen3-Reranker-0.6B` использует тот же unified-кернел
+  Qwen3 (12 режимов, тайл 64×64×32) и общий декодер `Qwen3Core`. С `Qwen3-Embedding-0.6B`
+  обе модели живут на **одном `hw_context`** (`npu_contexts:1`, `initialize`/`load_with_ctx`),
+  `/health` содержит блок `reranker` (`model`, `modes=12`, `contexts=1`, `weight_bos=112`,
+  `max_pos=512`, `true_token_id`/`false_token_id`, `loaded`, `init_ms`). Флаги демона:
+  `--reranker-dir DIR` (явно; если каталога нет — выход с кодом 1), `--no-reranker`;
+  без флагов демон сам подхватывает `models/Qwen3-Reranker-0.6B`, если каталог есть, иначе
+  работает без реранкера. Env: `NPU_RAG_RERANKER_DIR`, `NPU_RAG_RERANK=0` (отключает реранкер).
+  С `e5-small` реранкер тоже работает, но занимает второй контекст (`npu_contexts:2`).
+  Каталог реранкера нельзя выбрать как модель эмбеддингов: движок отвергает
+  `CrossEncoder/LogitScore`-каталог для `--model-dir`, а в MCP реестры `MODEL_SPECS` и
+  `RERANKER_SPECS` раздельны. Токенный бюджет пары: `NPU_RAG_RERANK_MAX_TOKENS=512` по
+  умолчанию (префикс 39 + тело ≤464 + суффикс 9, полный контекст модели); `256` — быстрый
+  режим (~2.2× меньше M=512-групп: 20×256 ≈ 3.0 с против 20×512 ≈ 6.5 с) ценой усечения
+  длинных документов.
+- Токенизация и префиксы — на стороне Python (`fastflow` + `tokenizers`): e5 —
+  `query: `/`passage: `; Qwen3 — query-инструкция из
+  `config_sentence_transformers.json` (`"Instruct: Given a web search query, retrieve relevant
+  passages that answer the query\nQuery:"`), документы без префикса. MCP вызывает
+  `server/tokenizer_helper.py` как постоянный подпроцесс (JSON-lines по stdio); сам MCP
+  остаётся stdlib-only.
+- Единый кернел: один PDI + 12 instruction streams на одном `hw_context` (обход лимита WDDM
+  5 контекстов и ~1.3 мс/launch на смену контекста); per-mode поток инструкций выбирается на
+  каждом запуске, смена режимов стоит ≈0. 6-буферный ABI `(opcode, instr, ninst, A, B, C)`.
+  Для Qwen3 тайл `64×64×32` (n=64 не поместился в память программы ядра, переполнение 432 Б).
+- Веса моделей загружаются один раз при старте: e5 — 48 int8 BO (21 МБ), Qwen3 — 112 int8 BO
+  (440 МБ) на модель (+112/440 МБ у реранкера); Qwen3-эмбеддинг и реранкер делят один
+  `hw_context`, `weight_bos`/`weight_bytes`/`npu_contexts` видны в `/health`.
+- Python MCP-сервер — только stdlib (3.13 из `fastflow`), внешних зависимостей нет;
+  `tokenizers`/`numpy` нужны только `server/tokenizer_helper.py` (отдельный процесс) и
+  инструментам `engine/tools/*` для сверки/замеров.
+
+## Инструменты MCP
+
+| Инструмент | Аргументы | Что делает |
+|---|---|---|
+| `rag_search` | `query`, `k` (1–20, по умолчанию 8), `path?` | Гибридный поиск: BM25-кандидаты + векторные кандидаты (`POST /search`) → RRF → rerank (`POST /rerank`, пул `NPU_RAG_RERANK_TOP`, по умолчанию 20 → top-k) → сниппеты `path:start-end`; при недоступном движке/нет векторов — лексический BM25, при отключённом/недоступном реранкере — порядок RRF |
+| `rag_index` | `paths?` (файлы/папки от корня workspace), `force?` | Запускает фоновую инкрементальную переиндексацию (чанки + эмбеддинги), отвечает сразу |
+| `rag_status` | — | Путь индекса, файлы/чанки, прогресс, покрытие эмбеддингов (модель/dim/векторы/фаза), sidecar, статус движка, конфиг реранкера и загружен ли он |
+
+Особенности:
+- запрос нормализуется: `camelCase` / `HTTPResponse` разбиваются на части, `snake_case` режется
+  токенизатором FTS5; стоп-слова (en/ru) отбрасываются; сначала `AND`, при нехватке — добор `OR`;
+- чанки ~80 строк с overlap 15, стараются заканчиваться на пустой строке или начале символа;
+- заголовок чанка — ближайшее определение (`def/class/function/struct/...`, для Markdown — заголовок);
+- индексация: `git ls-files --cached --others --exclude-standard` (если есть `.git`), иначе обход;
+  игнорируются `third_party`, `node_modules`, `build`, `target`, `bin`, `out`, `.venv`, бинарники,
+  lock-файлы и файлы > 1 МБ;
+- индекс лежит вне репозитория: `%LOCALAPPDATA%\npu-rag\indexes\<hash workspace>\index.sqlite`
+  (переопределяется `NPU_RAG_HOME`), workspace — env `NPU_RAG_WORKSPACE` или текущий cwd;
+- при старте сервер мгновенно отвечает и запускает фоновый incremental-скан; первый `rag_search`
+  ждёт готовности индекса не дольше `NPU_RAG_WAIT_SECONDS` (по умолчанию 8 с);
+- stdout — только JSON-RPC в UTF-8 (не зависит от кодовой страницы консоли Windows), логи — в stderr.
+- `rag_search` в гибридном режиме: BM25 (AND, добор OR) + векторные кандидаты через
+  `/search` → RRF `1/(60+rank)`; при включённом реранкере пул RRF (≥ k и
+  `NPU_RAG_RERANK_TOP=20`) прогоняется через `POST /rerank` (`sigmoid(yes−no)`), результаты
+  сортируются по score, в выдачу идут top-k с метками `rr #N + rrf #N`; в заголовке видны
+  `rerank <model> <pool>→<k> [tok …, engine …, npu …, host …]`, покрытие/модель/тайминги
+  векторов и метки `bm25 #N` / `vec score #N`. При отсутствии векторов или сбое движка
+  выдача лексическая; при отключённом/отсутствующем реранкере или ошибке `/rerank` —
+  порядок RRF и `rerank unavailable: <причина>` в заголовке.
+
+### Эмбеддинги и движок (этапы 2.4–2.5)
+
+- Модель по умолчанию — `qwen3-embedding-0.6b` (dim 1024); `NPU_RAG_EMBED_MODEL=e5-small`
+  переключает на e5-small (dim 384). Смена модели/формата — sidecar и метаданные
+  сбрасываются, все чанки переэмбеддятся (в фоне).
+- `NPU_RAG_EMBED=0` — полностью лексический режим (движок не запускается); также работает
+  без демона: при недоступном движке поиск идёт по BM25, а воркер повторяет попытки с
+  backoff и досчитывает векторы позже (backfill).
+- Демон один на машину: `NPU_RAG_ENGINE_URL` (по умолчанию `http://127.0.0.1:17653`),
+  автозапуск из MCP при первом вызове инструмента (`NPU_RAG_ENGINE_AUTOSTART=1`,
+  `NPU_RAG_ENGINE_START_TIMEOUT=30`), cross-process lock `%LOCALAPPDATA%\npu-rag\engine.lock`
+  и лог `engine.log` (или в `NPU_RAG_HOME`). Таймауты HTTP: `NPU_RAG_ENGINE_HTTP_TIMEOUT=300`,
+  `NPU_RAG_ENGINE_SEARCH_TIMEOUT=60`, `NPU_RAG_ENGINE_QUICK_TIMEOUT=0.4`.
+- Батчи бэкфилла: `NPU_RAG_EMBED_BATCH_CHUNKS=16` (1..64),
+  `NPU_RAG_EMBED_BATCH_TOKENS=2048` (32..8192), `NPU_RAG_EMBED_MAX_TOKENS=512` (16..512;
+  уменьшение ускоряет длинные чанки ценой усечения контекста),
+  `NPU_RAG_EMBED_RETRY_SECONDS=5`.
+- Sidecar `vectors.bin` лежит рядом с `index.sqlite`: заголовок `NPUVEC1` (version, dim,
+  count), fp16-строки (L2-нормированные), int64 chunk id; запись атомарная (tmp +
+  `os.replace`, демон маппит с `FILE_SHARE_DELETE`). Метаданные `embed_model`, `embed_dim`,
+  `embed_version`, `embed_count`, `embed_updated_at` — в SQLite `meta`.
+- Реранкер (этап 2.5): включён по умолчанию, если найден `models/Qwen3-Reranker-0.6B`;
+  `rag_status` показывает конфиг (`rerank: enabled/disabled · model · top · max_tokens · dir`)
+  и состояние движка (`rerank_engine: loaded (modes=12, contexts=1, shared_context=True, ...)`).
+  Env: `NPU_RAG_RERANK=0` (выключить стадию), `NPU_RAG_RERANK_MODEL`,
+  `NPU_RAG_RERANKER_DIR`, `NPU_RAG_RERANK_TOP=20` (1..50), `NPU_RAG_RERANK_MAX_TOKENS=512`
+  (64..512; `256` — быстрый режим ~2.2× по NPU на длинных парах), `NPU_RAG_RERANK_TIMEOUT=120`,
+  `NPU_RAG_RERANK_INSTRUCTION` (по умолчанию инструкция из карточки модели). Реранкер
+  никогда не выбирается как модель эмбеддингов (`RERANKER_SPECS` отдельно).
+- Скорость: короткие чанки пакуются в общий M-проход (десятки chunks/s), длинные
+  512-токенные — ~1.8 chunks/s (e5) / ~3.0 chunks/s (Qwen3 после оптимизации host-части,
+  этап 2.5; см. `docs/RESULTS.md`); для первого бэкфилла большого репозитория это минуты,
+  поиск при этом доступен сразу (лексический, затем частично гибридный по мере покрытия).
+  Запрос по умолчанию с реранком top-20 занимает ~1.7–1.8 с (top-20 пар на NPU + host);
+  без реранка (или с `NPU_RAG_RERANK=0`) — ~60 мс на Qwen3-эмбеддинг запроса.
+- Пути/процессы при необходимости переопределяются: `NPU_RAG_ENGINE_EXE`,
+  `NPU_RAG_KERNELS_DIR`, `NPU_RAG_TOKENIZER_PYTHON` (по умолчанию
+  `$HOME\fastflow\Scripts\python.exe`).
+
+## Подключение в OpenCode (V2)
+
+Уже добавлено в `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "npu-rag": {
+        "type": "local",
+        "command": [
+          "C:\\Users\\puzii\\fastflow\\Scripts\\python.exe",
+          "C:\\Users\\puzii\\IdeaProjects\\phoenix-mcp\\server\\npu_rag_mcp\\__main__.py"
+        ],
+        "protocol": "legacy"
+      }
+    }
+  }
+}
+```
+
+- `cwd` не задан → OpenCode запускает сервер в каталоге проекта, индекс привязан к workspace;
+- `protocol: "legacy"` — без пробного `server/discover` (2026-07-28), сервер реализует классический
+  `initialize` + newline-delimited JSON-RPC;
+- в Code Mode инструменты доступны как `tools.npu_rag.rag_search(...)`, `rag_index`, `rag_status`;
+- конфиг применяется без перезапуска OpenCode.
+
+Пример вывода `rag_search` (гибридный режим + реранк):
+
+```text
+rag_search "How do I shut down the background daemon cleanly so NPU resources are released?" · 5 result(s) · hybrid BM25+vector RRF (AND+OR) · rerank Qwen3-Reranker-0.6B 16→5 [tok 0.6ms, engine 1586ms, npu 1186ms, host 400ms] · vectors 16/16 Qwen3-Embedding-0.6B · [tok 0.2ms, engine 58.2ms, embed 58.0ms, cosine 0.12ms] · index: ready · 16 files, 16 chunks
+
+1. docs/shutdown.md:1-3  score=0.9999 (rr #1 + rrf #1 + bm25 #1 + vec 0.782 #1) · Graceful daemon termination
+   # Graceful daemon termination
+
+   Graceful termination procedure: the background daemon receives a POST /shutdown request, ...
+```
+
+При отсутствии движка/векторов заголовок содержит `BM25 lexical (AND)` и причину, например
+`vector: model changed: vectors=..., engine=... · vectors 0/10 (backfilling)`.
+
+## Тесты
+
+```powershell
+cd C:\Users\puzii\IdeaProjects\phoenix-mcp
+& "$HOME\fastflow\Scripts\python.exe" -m unittest discover -s tests -v
+```
+
+46 тестов: нормализация/чанкинг, инкрементальность и path-фильтр, игнор каталогов/бинарников,
+sidecar `vectors.bin` (формат/валидация/roundtrip), `EmbeddingService` с fake engine/tokenizer
+(бэкфилл, sidecar+meta, RRF, path-фильтр, смена модели → re-embed, прунинг, лексический
+fallback и восстановление), реранк-сервис и поиск (`RerankServiceTests`, `SearchRerankTests`:
+сортировка по score, fallback на RRF/BM25, ошибки, path-фильтр), шаблон/усечение реранкера
+(`tests/test_rerank.py`), разделение реестров моделей (реранкер нельзя выбрать как
+эмбеддинг), флаги запуска демона (`--reranker-dir`/`--no-reranker`), smoke MCP-процесса
+over stdio (initialize → tools/list → rag_status/rag_index/rag_search → не-ASCII на
+cp1251-консоли → ошибки инструментов; с `NPU_RAG_EMBED=0`, чтобы не поднимать реальный демон).
+
+## Проверено на репозитории `npu`
+
+- Полная индексация: 129 файлов, 658 чанков, ~0.27 с (без `third_party`/`build`).
+- Запросы: 0.3–1.0 мс; находит `docs/architecture.md`, `xdna_bridge.cpp`, `PLAN.md` по
+  идентификаторам и русским запросам.
+
+## Ограничения и что дальше
+
+- Реранкер `Qwen3-Reranker-0.6B` включён по умолчанию (если есть каталог модели) и добавляет
+  к запросу ~1.6–1.8 с (20 пар × ~512 токенов, NPU ~1.2–1.3 с + host ~0.4 с; худший случай
+  20×512 — ~6.5 с). Для ускорения: `NPU_RAG_RERANK=0` (только RRF), `NPU_RAG_RERANK_TOP`
+  меньше 20 или `NPU_RAG_RERANK_MAX_TOKENS=256`. При отсутствии каталога/ошибке реранкера
+  поиск не ломается — выдача RRF с `rerank unavailable: …` в заголовке.
+- Один workspace на процесс MCP; кросс-проектный поиск не поддерживается. Демон один на
+  машину и обслуживает одну модель эмбеддингов (по умолчанию Qwen3-Embedding-0.6B) и один
+  реранкер; разные workspace с разными `NPU_RAG_EMBED_MODEL` будут переключать модель и
+  переэмбеддивать sidecar. `e5-small` + реранкер занимает 2 `hw_context`, Qwen3 + реранкер — 1.
+- Host-часть (`attention/нормы/эпилоги`) по-прежнему считается на CPU (fp32 + AVX2,
+  постоянный `ThreadPool`, `NPU_RAG_THREADS`); после оптимизации этапа 2.5 long-doc 403
+  токена — host ~102 мс / total ~315 мс (было 981/1206 мс), батч 12 mixed — host ~74 мс
+  (было 547 мс). На самых длинных 512-токенных парах реранкера host всё ещё ~2 с на 20 пар.
+- Точность Qwen3 ограничена int8-квантизацией активаций per-row (веса per-channel почти не
+  теряют): embedding cosine 0.966–0.989, top-1 совпадает; reranker max |Δlogit| 0.77,
+  корреляция 0.9988, порядок пар и top-1 совпали (в MCP 5/5 запросов дали ожидаемый top-1).
+  При необходимости точность можно поднять сглаживанием активаций (SmoothQuant-подобным)
+  без смены ABI кернела.
+- Длина последовательности ограничена 512 токенами (`max_pos=512`, M-варианты 64/256/512)
+  для обеих моделей и реранкера; модель Qwen3 поддерживает 32k, но для этого понадобятся
+  дополнительные M-варианты/чанкинг. Длинные пары реранкера усекаются до
+  `NPU_RAG_RERANK_MAX_TOKENS` (по умолчанию 512: 39 префикс + ≤464 тела + 9 суффикс).

@@ -1,0 +1,271 @@
+"""Workspace scanning and incremental background indexing."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from . import config
+from .chunker import Chunk, chunk_text, language_for
+from .store import Store
+
+
+def _is_binary_name(name: str) -> bool:
+    low = name.lower()
+    if low in config.SKIP_FILES:
+        return True
+    if any(low.endswith(ext) for ext in (".min.js", ".min.css", ".map", ".bundle.js")):
+        return True
+    suffix = Path(low).suffix
+    return suffix in config.BINARY_EXTS
+
+
+def _rel_allowed(rel: str) -> bool:
+    parts = rel.split("/")
+    for part in parts[:-1]:
+        if part in config.SKIP_DIRS:
+            return False
+    name = parts[-1]
+    if not name or _is_binary_name(name):
+        return False
+    return True
+
+
+def _git_ls_files(root: Path) -> list[str] | None:
+    """Tracked + untracked-but-not-ignored files, or None if git is unavailable."""
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            timeout=60,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.decode("utf-8", errors="replace")
+    return [p for p in raw.split("\0") if p]
+
+
+def _walk_files(root: Path) -> list[str]:
+    out: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in config.SKIP_DIRS)
+        rel_dir = os.path.relpath(dirpath, root)
+        for fn in sorted(filenames):
+            rel = fn if rel_dir == "." else f"{rel_dir}/{fn}"
+            out.append(rel.replace("\\", "/"))
+    return out
+
+
+class Indexer(threading.Thread):
+    def __init__(self, store: Store, root: Path, on_change: Any = None) -> None:
+        super().__init__(name="npu-rag-indexer", daemon=True)
+        self.store = store
+        self.root = root
+        self._on_change = on_change
+        self._cond = threading.Condition()
+        # Initial request: full incremental scan on startup (cheap if index is fresh).
+        self._pending: dict[str, Any] | None = {"paths": None, "force": False}
+        self._stop_flag = False
+        self.initial_ready = threading.Event()
+        self._state_lock = threading.Lock()
+        self._phase = "idle"
+        self._total = 0
+        self._done = 0
+        self._current = ""
+        self._started_at: float | None = None
+        self._finished_at: float | None = None
+        self._last_error: str | None = None
+
+    # -- public -----------------------------------------------------------
+
+    def trigger(self, paths: list[str] | None = None, force: bool = False) -> None:
+        p = list(paths) if paths else None
+        with self._cond:
+            if self._pending is None:
+                self._pending = {"paths": p, "force": bool(force)}
+            else:
+                cur = self._pending["paths"]
+                if cur is None or p is None:
+                    self._pending["paths"] = None
+                else:
+                    merged = list(cur)
+                    for item in p:
+                        if item not in merged:
+                            merged.append(item)
+                    self._pending["paths"] = merged
+                self._pending["force"] = bool(self._pending["force"] or force)
+            self._cond.notify()
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stop_flag = True
+            self._cond.notify_all()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._state_lock:
+            busy = self._phase != "idle"
+            return {
+                "phase": self._phase,
+                "total": self._total,
+                "done": self._done,
+                "current": self._current,
+                "started_at": self._started_at,
+                "finished_at": self._finished_at,
+                "last_error": self._last_error,
+                "pending": self._pending is not None,
+                "initial_ready": self.initial_ready.is_set(),
+                "busy": busy,
+            }
+
+    # -- worker -----------------------------------------------------------
+
+    def run(self) -> None:
+        first = True
+        while True:
+            with self._cond:
+                while self._pending is None and not self._stop_flag:
+                    self._cond.wait()
+                if self._pending is None and self._stop_flag:
+                    break
+                req = self._pending
+                self._pending = None
+            try:
+                self._run_scan(req["paths"], req["force"])
+                self._set(last_error=None)
+            except Exception as exc:  # noqa: BLE001 - keep the worker alive
+                msg = f"{type(exc).__name__}: {exc}"
+                self._set(phase="idle", current="", last_error=msg, finished_at=time.time())
+                print(f"[npu-rag-mcp] index error: {msg}", file=sys.stderr, flush=True)
+            finally:
+                if self._on_change is not None:
+                    try:
+                        self._on_change()
+                    except Exception:  # noqa: BLE001 - embedding wake must never kill indexing
+                        pass
+                if first:
+                    self.initial_ready.set()
+                    first = False
+
+    def _set(self, **kw: Any) -> None:
+        with self._state_lock:
+            for key, val in kw.items():
+                setattr(self, f"_{key}", val)
+
+    def _in_scope(self, rel: str, prefixes: list[str] | None) -> bool:
+        if prefixes is None:
+            return True
+        for pref in prefixes:
+            if pref == "" or rel == pref or rel.startswith(pref + "/"):
+                return True
+        return False
+
+    def _resolve_scope(self, paths: list[str] | None) -> list[str] | None:
+        """Turn requested paths into workspace-relative prefixes (None = whole workspace)."""
+        if not paths:
+            return None
+        root_str = str(self.root)
+        prefixes: list[str] = []
+        for raw in paths:
+            try:
+                p = Path(raw)
+                if not p.is_absolute():
+                    p = self.root / p
+                rp = os.path.realpath(str(p))
+                if os.path.normcase(rp) == os.path.normcase(os.path.realpath(root_str)):
+                    return None
+                if os.path.commonpath([rp, os.path.realpath(root_str)]) != os.path.realpath(root_str):
+                    continue
+                rel = os.path.relpath(rp, os.path.realpath(root_str)).replace("\\", "/")
+            except Exception:
+                continue
+            if rel and rel != ".":
+                prefixes.append(rel.rstrip("/"))
+        # If a prefix is a file, keep as-is; _in_scope matches both exact files and subdirs.
+        return prefixes or []
+
+    def _list_files(self) -> list[str]:
+        files = _git_ls_files(self.root)
+        if files is None:
+            files = _walk_files(self.root)
+        out: list[str] = []
+        for rel in files:
+            rel = rel.replace("\\", "/")
+            if not _rel_allowed(rel):
+                continue
+            full = self.root / rel
+            try:
+                st = full.stat()
+            except OSError:
+                continue
+            if not full.is_file():
+                continue
+            if st.st_size <= 0 or st.st_size > config.MAX_FILE_BYTES:
+                continue
+            out.append(rel)
+        return sorted(set(out))
+
+    def _run_scan(self, paths: list[str] | None, force: bool) -> None:
+        self._set(phase="scanning", total=0, done=0, current="", started_at=time.time(), finished_at=None, last_error=None)
+        prefixes = self._resolve_scope(paths) if paths else None
+        if prefixes == []:
+            self._set(phase="idle", finished_at=time.time())
+            return
+        current = [rel for rel in self._list_files() if self._in_scope(rel, prefixes)]
+        existing = self.store.get_files_meta()
+        current_set = set(current)
+
+        changed: list[str] = []
+        for rel in current:
+            try:
+                st = (self.root / rel).stat()
+            except OSError:
+                continue
+            meta = existing.get(rel)
+            if force or meta is None or meta[0] != st.st_mtime_ns or meta[1] != st.st_size:
+                changed.append(rel)
+
+        # Anything previously indexed in scope that is no longer listed: deleted, ignored,
+        # too large, or otherwise filtered out.
+        removed = sorted(
+            rel for rel in existing if rel not in current_set and self._in_scope(rel, prefixes)
+        )
+
+        total = len(changed) + len(removed)
+        done = 0
+        self._set(phase="indexing", total=total, done=0)
+        if removed:
+            self.store.delete_paths(removed)
+            done += len(removed)
+            self._set(done=done)
+
+        for rel in changed:
+            full = self.root / rel
+            self._set(current=rel)
+            try:
+                st = full.stat()
+                data = full.read_bytes()
+            except OSError:
+                self.store.delete_paths([rel])
+                done += 1
+                self._set(done=done)
+                continue
+            lang = language_for(rel)
+            chunks: list[Chunk] = []
+            if b"\x00" not in data[:8192]:
+                text = data.decode("utf-8", errors="replace")
+                chunks = chunk_text(text, lang)
+            self.store.replace_file(rel, st.st_mtime_ns, st.st_size, lang, chunks)
+            done += 1
+            self._set(done=done)
+
+        self.store.meta_set("last_scan_finished_at", str(time.time()))
+        self._set(phase="idle", current="", finished_at=time.time())

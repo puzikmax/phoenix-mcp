@@ -6,7 +6,7 @@
 
 ## Этап 1 — лексический MCP (CPU, без моделей)
 
-Замеры на корпусе `C:\Users\puzii\IdeaProjects\npu` (Windows 11, fastflow Python 3.13.1):
+Замеры на корпусе соседнего репозитория `../npu` (Windows 11, fastflow Python 3.13.1):
 
 | Метрика | Значение | Условия |
 |---|---|---|
@@ -336,8 +336,9 @@ standalone-сборки (M=64: +8–9%, M=256: +2–7%, M=512: +0–5%) из-з�
   `gguf_reader`, `prepack`, нужные заголовки. `CMakeLists.txt` использует только
   `XRT_ROOT`/`NPU_XDNA_ROOT` внутри репозитория; `POST_BUILD` копирует
   `xrt_coreutil.dll` в каталог каждого `.exe`.
-- Проверено без путей `../npu`: `PATH="C:\Windows\System32;C:\Windows"` —
-  `npu-encoder` грузит e5 (121 мс) и Qwen3 (1.66 с), `/health` и верификации проходят;
+- Проверено без путей `../npu` и с минимальным `PATH` (только системные каталоги Windows,
+  `%SystemRoot%\System32;%SystemRoot%`) — `npu-encoder` грузит e5 (121 мс) и Qwen3 (1.66 с),
+  `/health` и верификации проходят;
   `unified_bench --preset qwen3 --verify-only --mode 0` — exact; `gemm_bench` (e5
   standalone) — verify exact + замеры; `ctx_probe` работает. Инспекция модулей процесса
   `unified_bench` подтверждает загрузку локальной копии

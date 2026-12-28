@@ -94,74 +94,166 @@ phoenix-mcp/
   docs/RESULTS.md              # результаты и замеры с квалификаторами
 ```
 
-Сборка движка и кернелов (Windows, MSVC + XRT; всё нужное вендорено в `engine/third_party/`,
-соседний репозиторий `../npu` не требуется):
+## Сборка
+
+Предварительные требования: Windows 11 x64 с NPU-драйвером (XRT), Visual Studio 2022 (MSVC) + CMake, Python 3.13 в `$HOME\fastflow` с `numpy`, `tokenizers` и `aie.iron` (для сборки кернелов). Всё нужное для C++ и рантайма (XRT, `npu_xdna_bridge`) вендорено в `engine/third_party/` — соседний репозиторий `../npu` не требуется.
+
+### Модели
+
+Каталог `models/` не входит в git (`.gitignore`); положите туда HF-снапшоты (`model.safetensors`, `config.json`, `tokenizer.json` и остальные файлы модели):
+
+| Модель | Каталог по умолчанию | Назначение |
+|---|---|---|
+| `multilingual-e5-small` | `models\multilingual-e5-small` | эмбеддинги, dim 384 (альтернатива) |
+| `Qwen3-Embedding-0.6B` | `models\Qwen3-Embedding-0.6B` | эмбеддинги по умолчанию в MCP, dim 1024 |
+| `Qwen3-Reranker-0.6B` | `models\Qwen3-Reranker-0.6B` | реранкер (стадия RRF → rerank) |
+
+Пути переопределяются флагами `--model-dir`/`--reranker-dir`/`--kernels-dir` у демона или переменными окружения (см. ниже). Веса квантуются в int8 per-channel при загрузке в память; отдельный конвертер не нужен.
+
+### Кернелы AIE2
 
 ```powershell
-# 1) Кернелы (fastflow Python; NPU_RUNTIME=xrt обязателен)
-$env:NPU_RUNTIME = 'xrt'
+$env:NPU_RUNTIME = 'xrt'   # обязательно: без него aiecc не добавит DDR-офсет 0x80000000
 & "$HOME\fastflow\Scripts\python.exe" engine\kernels\build_kernels.py --kind unified
 #   -> engine\build\kernels\gemm_i8_e5u_64x64x32.xclbin + gemm_i8_e5u_m00..m11.bin
 & "$HOME\fastflow\Scripts\python.exe" engine\kernels\build_kernels.py `
     --preset qwen3-embedding-0.6b --kind unified
 #   -> engine\build\kernels\gemm_i8_q3u_64x64x32.xclbin + gemm_i8_q3u_m00..m11.bin
-# standalone-сборка для gemm_bench: build_kernels.py --kind standalone
+```
 
-# 2) C++ таргеты (CMake сам копирует xrt_coreutil.dll рядом с .exe)
+Параметры `build_kernels.py`:
+
+| Параметр | Значения / по умолчанию | Смысл |
+|---|---|---|
+| `--preset` | `e5-small`, `qwen3-embedding-0.6b`; по умолчанию `e5-small` | набор из 12 форм (4 слоя × M=64/256/512) |
+| `--kind` | `unified` (по умолчанию), `standalone` | `unified` — один PDI для демона (`gemm_i8_*u_64x64x32.xclbin` + `m00..m11.bin`); `standalone` — по одному xclbin/bin на форму для `gemm_bench` |
+| `--force` | флаг | пересобрать, даже если артефакты уже есть |
+| `--out-dir` | `engine\build\kernels` | каталог вывода |
+
+### C++ движок
+
+```powershell
 cmake -S engine -B engine\build\win -G "Visual Studio 17 2022" -A x64
 cmake --build engine\build\win --config Release --target npu_encoder unified_bench gemm_bench ctx_probe
 ```
 
-Запуск демона и проверка:
+| Цель CMake | Артефакт | Назначение |
+|---|---|---|
+| `npu_encoder` | `engine\build\win\Release\npu-encoder.exe` | HTTP-демон эмбеддингов и реранкера |
+| `unified_bench` | `engine\build\win\Release\unified_bench.exe` | strict-верификация и замеры 12 режимов unified-кернела |
+| `gemm_bench` | `engine\build\win\Release\gemm_bench.exe` | верификация/замер одной формы standalone-кернела |
+| `ctx_probe` | `engine\build\win\Release\ctx_probe.exe` | проверка лимита `hw_context` и цены смены контекста |
+
+CMake сам копирует `xrt_coreutil.dll` рядом с каждым `.exe`.
+
+## Запуск и параметры
+
+### Вариант 1 — через OpenCode (штатный)
+
+MCP-сервер запускается OpenCode как локальный stdio-процесс; демон `npu-encoder` MCP поднимает сам при первом запросе (если включён автозапуск). Конфиг MCP (`command`, `cwd`, `environment`, `protocol`) — в разделе [«Подключение в OpenCode (V2)»](#подключение-в-opencode-v2). В `environment` можно задать любые `NPU_RAG_*` из таблиц ниже (значения строками). Проверка подключения: `opencode mcp list` → `connected`.
+
+### Вариант 2 — MCP вручную (stdio)
 
 ```powershell
-# e5-small (по умолчанию)
-Start-Process engine\build\win\Release\npu-encoder.exe -ArgumentList "--port","17653"
-Invoke-WebRequest http://127.0.0.1:17653/health -UseBasicParsing | Select-Object -Expand Content
-#   contexts=1, instr_streams=12, modes=12, weight_bos=48, weight_bytes=21233664
+cd <repo>
+$env:NPU_RAG_HOME = "$env:TEMP\npu-rag-test"   # изоляция индекса/лога/лока (необязательно)
+$env:NPU_RAG_EMBED = "0"                       # чисто лексический режим, без демона
+& "$HOME\fastflow\Scripts\python.exe" server\npu_rag_mcp\__main__.py
+```
 
-# Qwen3-Embedding-0.6B
+Процесс читает JSON-RPC из stdin и пишет ответы в stdout (логи — в stderr). Для интерактивной работы запускайте его через MCP-клиент/OpenCode; smoke-тест `tests/test_mcp_smoke.py` показывает обмен. Без `NPU_RAG_EMBED=0` сервер сам поднимет демон (см. вариант 3) на `NPU_RAG_ENGINE_URL` (по умолчанию `http://127.0.0.1:17653`) с моделью `NPU_RAG_EMBED_MODEL` (по умолчанию `qwen3-embedding-0.6b`).
+
+### Вариант 3 — демон `npu-encoder` вручную
+
+Команды выполняются из корня репозитория.
+
+```powershell
+# 0) справка по флагам
+engine\build\win\Release\npu-encoder.exe --help
+
+# 1) e5-small, только эмбеддинги (1 hw_context)
 Start-Process engine\build\win\Release\npu-encoder.exe `
-  -ArgumentList "--model-dir","models\Qwen3-Embedding-0.6B","--port","17654"
-Invoke-WebRequest http://127.0.0.1:17654/health -UseBasicParsing | Select-Object -Expand Content
-#   dim=1024, layers=28, modes=12, weight_bos=112, weight_bytes=440401920, init_ms ~0.4-1.7 s
-#   (с реранкером: +reranker block, npu_contexts=1 при Qwen3-Embedding + Qwen3-Reranker)
+  -ArgumentList "--model-dir","models\multilingual-e5-small","--no-reranker","--port","17653"
 
-# сверка против numpy fp32-эталонов (tokenizers/numpy только в fastflow)
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_e5.py
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_qwen3.py --url http://127.0.0.1:17654
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_e5_http.py --iters 20
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_qwen3_http.py --url http://127.0.0.1:17654 --iters 20
+# 2) Qwen3-Embedding, только эмбеддинги
+Start-Process engine\build\win\Release\npu-encoder.exe `
+  -ArgumentList "--model-dir","models\Qwen3-Embedding-0.6B","--no-reranker","--port","17653"
 
-# POST /search: launch a daemon (as above), then:
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_search.py --url http://127.0.0.1:17653 --vectors 2000 --iters 20
-
-# Этап 2.4: MCP + автостарт демона + гибридный поиск (порт 17653 должен быть свободен;
-# скрипты сами запускают/останавливают демон и работают во временном NPU_RAG_HOME)
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_hybrid.py --model e5-small --iters 5
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_hybrid.py --model qwen3-embedding-0.6b --iters 5
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_mcp_long_chunks.py --model e5-small --chunks 16
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_mcp_long_chunks.py --model qwen3-embedding-0.6b --chunks 16
-
-# Этап 2.5: реранкер (демон с Qwen3-Embedding + Qwen3-Reranker на общем контексте)
+# 3) Qwen3-Embedding + Qwen3-Reranker на общем hw_context (npu_contexts=1)
 Start-Process engine\build\win\Release\npu-encoder.exe `
   -ArgumentList "--model-dir","models\Qwen3-Embedding-0.6B","--reranker-dir","models\Qwen3-Reranker-0.6B","--port","17654"
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_reranker.py --url http://127.0.0.1:17654 --iters 5
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_rerank_http.py --url http://127.0.0.1:17654 --iters 3
-# POST /shutdown после проверки; сквозная проверка MCP поднимает демон сама:
-& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_rerank.py --iters 5
 
-# проверка всех 12 режимов кернела до тайминга (strict ones + full) + замеры
-engine\build\win\Release\unified_bench.exe --kernels-dir engine\build\kernels --iters 30
-engine\build\win\Release\unified_bench.exe --preset qwen3 --kernels-dir engine\build\kernels --iters 30
-# только верификация без тайминга: --verify-only
+# 4) e5-small + Qwen3-Reranker (2 hw_context)
+Start-Process engine\build\win\Release\npu-encoder.exe `
+  -ArgumentList "--model-dir","models\multilingual-e5-small","--reranker-dir","models\Qwen3-Reranker-0.6B","--port","17654"
 
-# standalone-замер одной формы через вендоренный npu_xdna_bridge
-engine\build\win\Release\gemm_bench.exe `
-  --xclbin engine\build\kernels\gemm_i8_64x384x1152_64x64x32.xclbin `
-  --inst engine\build\kernels\gemm_i8_64x384x1152_64x64x32.bin `
-  --m 64 --k 384 --n 1152 --tile 64,64,32 --scale-mode full
+# 5) без флагов: модель по умолчанию — e5-small (models\multilingual-e5-small),
+#    реранкер подхватится сам, если существует models\Qwen3-Reranker-0.6B; порт 17653
+Start-Process engine\build\win\Release\npu-encoder.exe
+
+# health и остановка
+Invoke-RestMethod http://127.0.0.1:17653/health | ConvertTo-Json -Depth 5
+Invoke-RestMethod -Method Post http://127.0.0.1:17653/shutdown
 ```
+
+Флаги демона (CLI перекрывает одноимённые env-переменные):
+
+| Флаг | По умолчанию | Смысл |
+|---|---|---|
+| `--model-dir DIR` | `models\multilingual-e5-small` (env `NPU_RAG_MODEL_DIR`) | каталог модели эмбеддингов; тип определяется по `config.json` (`bert` → e5, `qwen3` → Qwen3); каталог реранкера как `--model-dir` отвергается |
+| `--reranker-dir DIR` | `models\Qwen3-Reranker-0.6B` (env `NPU_RAG_RERANKER_DIR`) | явно включить реранкер; если каталога нет — выход с кодом 1 |
+| `--no-reranker` | — (флага нет) | не загружать реранкер (env `NPU_RAG_RERANK=0`); без флага и явного каталога демон сам загрузит реранкер, только если каталог по умолчанию существует |
+| `--kernels-dir DIR` | `engine\build\kernels` (env `NPU_RAG_KERNELS_DIR`) | каталог с `gemm_i8_*_64x64x32.xclbin` и `m00..m11.bin` |
+| `--host HOST` | `127.0.0.1` (env `NPU_RAG_ENGINE_HOST`) | адрес прослушивания |
+| `--port N` | `17653` (env `NPU_RAG_ENGINE_PORT`) | порт; MCP-клиент должен указывать тот же порт в `NPU_RAG_ENGINE_URL` |
+| `--help`, `-h` | — | краткая справка |
+
+Важно: у самого демона модель по умолчанию — **e5-small**, а MCP при автозапуске всегда передаёт явные `--model-dir` (из `NPU_RAG_EMBED_MODEL`, по умолчанию Qwen3-Embedding-0.6B), `--kernels-dir`, `--host`, `--port`, а также `--reranker-dir` (если реранкер включён и каталог есть) или `--no-reranker`. Автозапуск работает без окна консоли; stdout/stderr демона пишутся в `%LOCALAPPDATA%\npu-rag\engine.log` (или `NPU_RAG_HOME\engine.log`). Запуск вручную через `Start-Process` открывает окно консоли — это нормально; останавливать демон нужно через `POST /shutdown` (закрытие окна во время запроса прерывает его). При ручном запуске на порту 17653 не держите параллельно другой `npu-encoder`: занятый порт даёт `FAILED to listen`. `/health` при e5-small: `weight_bos=48, weight_bytes=21233664`; при Qwen3-Embedding: `dim=1024, layers=28, weight_bos=112, weight_bytes=440401920`; с реранкером добавляется блок `reranker` и `npu_contexts=1` (Qwen3) или `2` (e5).
+
+### Переменные окружения MCP (читаются при запросах)
+
+| Переменная | По умолчанию | Смысл |
+|---|---|---|
+| `NPU_RAG_WORKSPACE` | текущий cwd | корень workspace для индекса |
+| `NPU_RAG_HOME` | `%LOCALAPPDATA%\npu-rag` | каталог индексов, `engine.lock`, `engine.log` |
+| `NPU_RAG_WAIT_SECONDS` | `8` | сколько первый `rag_search` ждёт первичный скан/индекс |
+| `NPU_RAG_EMBED` | `1` | `0` — полностью лексический режим (демон не запускается) |
+| `NPU_RAG_EMBED_MODEL` | `qwen3-embedding-0.6b` | модель эмбеддингов: `qwen3-embedding-0.6b` (синонимы `qwen3`, полное имя) или `e5-small` (`e5`, `multilingual-e5-small`) |
+| `NPU_RAG_EMBED_MAX_TOKENS` | `512` (16..512) | максимум токенов на чанк при эмбеддинге (меньше — быстрее, но с усечением) |
+| `NPU_RAG_EMBED_BATCH_CHUNKS` | `16` (1..64) | максимум чанков в одном `POST /embed` бэкфилла |
+| `NPU_RAG_EMBED_BATCH_TOKENS` | `2048` (32..8192) | максимум суммарных токенов в одном батче бэкфилла |
+| `NPU_RAG_EMBED_RETRY_SECONDS` | `5` | пауза между повторами бэкфилла при недоступном демоне |
+| `NPU_RAG_ENGINE_URL` | `http://127.0.0.1:17653` | URL демона для MCP (должен совпадать с портом демона) |
+| `NPU_RAG_ENGINE_AUTOSTART` | `1` | разрешить MCP запускать демон |
+| `NPU_RAG_ENGINE_START_TIMEOUT` | `30` | таймаут ожидания готовности демона, с |
+| `NPU_RAG_ENGINE_HTTP_TIMEOUT` | `300` | таймаут `/embed` (и общего HTTP), с |
+| `NPU_RAG_ENGINE_SEARCH_TIMEOUT` | `60` | таймаут `/search`, с |
+| `NPU_RAG_ENGINE_QUICK_TIMEOUT` | `0.4` | таймаут `/health`/проб, с |
+| `NPU_RAG_ENGINE_EXE` | `engine\build\win\Release\npu-encoder.exe` | путь к демону для автозапуска |
+| `NPU_RAG_KERNELS_DIR` | `engine\build\kernels` | каталог кернелов (и для MCP-автозапуска, и для демона) |
+| `NPU_RAG_TOKENIZER_PYTHON` | `$HOME\fastflow\Scripts\python.exe` | Python с `tokenizers` для helper-процесса |
+| `NPU_RAG_RERANK` | `1` | `0` — выключить стадию реранка (и передать `--no-reranker` демону) |
+| `NPU_RAG_RERANK_MODEL` | `qwen3-reranker-0.6b` | ключ реранкера из `RERANKER_SPECS` |
+| `NPU_RAG_RERANKER_DIR` | `models\Qwen3-Reranker-0.6B` | каталог модели реранкера |
+| `NPU_RAG_RERANK_TOP` | `20` (1..50) | размер пула RRF, отправляемого в `/rerank` |
+| `NPU_RAG_RERANK_MAX_TOKENS` | `512` (64..512) | бюджет токенов пары (39 префикс + тело + 9 суффикс); `256` — быстрый режим |
+| `NPU_RAG_RERANK_TIMEOUT` | `120` | таймаут `/rerank`, с |
+| `NPU_RAG_RERANK_INSTRUCTION` | инструкция из карточки модели | инструкция в шаблоне пары |
+
+### Переменные окружения демона/движка
+
+| Переменная | По умолчанию | Смысл |
+|---|---|---|
+| `NPU_RAG_MODEL_DIR` | `models\multilingual-e5-small` | модель эмбеддингов (альтернатива `--model-dir`) |
+| `NPU_RAG_KERNELS_DIR` | `engine\build\kernels` | каталог кернелов |
+| `NPU_RAG_RERANKER_DIR` | `models\Qwen3-Reranker-0.6B` | каталог реранкера (как явный `--reranker-dir`) |
+| `NPU_RAG_RERANK` | `1` | `0` — не загружать реранкер |
+| `NPU_RAG_ENGINE_HOST` | `127.0.0.1` | адрес прослушивания |
+| `NPU_RAG_ENGINE_PORT` | `17653` | порт демона |
+| `NPU_RAG_THREADS` | `min(hw, 16)` (1..64) | число потоков host-части Qwen3 (attention/нормы/SwiGLU) |
+| `NPU_RAG_PROFILE` | не задано | если задано (например, `=1`) — печатать профиль этапов/вызовов NPU в stderr |
+
+## HTTP API и движок
 
 - Демон (`/embed`): тело `{"inputs": [[token_id, ...], ...]}`; ответ содержит `dim` (384 для
   e5-small, 1024 для Qwen3-Embedding-0.6B), `count`, `total_ms`, `npu_ms`, `host_ms`,
@@ -179,12 +271,9 @@ engine\build\win\Release\gemm_bench.exe `
   Qwen3 (12 режимов, тайл 64×64×32) и общий декодер `Qwen3Core`. С `Qwen3-Embedding-0.6B`
   обе модели живут на **одном `hw_context`** (`npu_contexts:1`, `initialize`/`load_with_ctx`),
   `/health` содержит блок `reranker` (`model`, `modes=12`, `contexts=1`, `weight_bos=112`,
-  `max_pos=512`, `true_token_id`/`false_token_id`, `loaded`, `init_ms`). Флаги демона:
-  `--reranker-dir DIR` (явно; если каталога нет — выход с кодом 1), `--no-reranker`;
-  без флагов демон сам подхватывает `models/Qwen3-Reranker-0.6B`, если каталог есть, иначе
-  работает без реранкера. Env: `NPU_RAG_RERANKER_DIR`, `NPU_RAG_RERANK=0` (отключает реранкер).
-  С `e5-small` реранкер тоже работает, но занимает второй контекст (`npu_contexts:2`).
-  Каталог реранкера нельзя выбрать как модель эмбеддингов: движок отвергает
+  `max_pos=512`, `true_token_id`/`false_token_id`, `loaded`, `init_ms`). Флаги и env демона —
+  в таблицах выше. С `e5-small` реранкер тоже работает, но занимает второй контекст
+  (`npu_contexts:2`). Каталог реранкера нельзя выбрать как модель эмбеддингов: движок отвергает
   `CrossEncoder/LogitScore`-каталог для `--model-dir`, а в MCP реестры `MODEL_SPECS` и
   `RERANKER_SPECS` раздельны. Токенный бюджет пары: `NPU_RAG_RERANK_MAX_TOKENS=512` по
   умолчанию (префикс 39 + тело ≤464 + суффикс 9, полный контекст модели); `256` — быстрый
@@ -245,15 +334,9 @@ engine\build\win\Release\gemm_bench.exe `
 - `NPU_RAG_EMBED=0` — полностью лексический режим (движок не запускается); также работает
   без демона: при недоступном движке поиск идёт по BM25, а воркер повторяет попытки с
   backoff и досчитывает векторы позже (backfill).
-- Демон один на машину: `NPU_RAG_ENGINE_URL` (по умолчанию `http://127.0.0.1:17653`),
-  автозапуск из MCP при первом вызове инструмента (`NPU_RAG_ENGINE_AUTOSTART=1`,
-  `NPU_RAG_ENGINE_START_TIMEOUT=30`), cross-process lock `%LOCALAPPDATA%\npu-rag\engine.lock`
-  и лог `engine.log` (или в `NPU_RAG_HOME`). Таймауты HTTP: `NPU_RAG_ENGINE_HTTP_TIMEOUT=300`,
-  `NPU_RAG_ENGINE_SEARCH_TIMEOUT=60`, `NPU_RAG_ENGINE_QUICK_TIMEOUT=0.4`.
-- Батчи бэкфилла: `NPU_RAG_EMBED_BATCH_CHUNKS=16` (1..64),
-  `NPU_RAG_EMBED_BATCH_TOKENS=2048` (32..8192), `NPU_RAG_EMBED_MAX_TOKENS=512` (16..512;
-  уменьшение ускоряет длинные чанки ценой усечения контекста),
-  `NPU_RAG_EMBED_RETRY_SECONDS=5`.
+- Демон один на машину: адрес `NPU_RAG_ENGINE_URL`, автозапуск при первом вызове инструмента,
+  cross-process lock `%LOCALAPPDATA%\npu-rag\engine.lock` и лог `engine.log` (или в
+  `NPU_RAG_HOME`); таймауты и параметры бэкфилла — в таблицах переменных окружения выше.
 - Sidecar `vectors.bin` лежит рядом с `index.sqlite`: заголовок `NPUVEC1` (version, dim,
   count), fp16-строки (L2-нормированные), int64 chunk id; запись атомарная (tmp +
   `os.replace`, демон маппит с `FILE_SHARE_DELETE`). Метаданные `embed_model`, `embed_dim`,
@@ -261,11 +344,8 @@ engine\build\win\Release\gemm_bench.exe `
 - Реранкер (этап 2.5): включён по умолчанию, если найден `models/Qwen3-Reranker-0.6B`;
   `rag_status` показывает конфиг (`rerank: enabled/disabled · model · top · max_tokens · dir`)
   и состояние движка (`rerank_engine: loaded (modes=12, contexts=1, shared_context=True, ...)`).
-  Env: `NPU_RAG_RERANK=0` (выключить стадию), `NPU_RAG_RERANK_MODEL`,
-  `NPU_RAG_RERANKER_DIR`, `NPU_RAG_RERANK_TOP=20` (1..50), `NPU_RAG_RERANK_MAX_TOKENS=512`
-  (64..512; `256` — быстрый режим ~2.2× по NPU на длинных парах), `NPU_RAG_RERANK_TIMEOUT=120`,
-  `NPU_RAG_RERANK_INSTRUCTION` (по умолчанию инструкция из карточки модели). Реранкер
-  никогда не выбирается как модель эмбеддингов (`RERANKER_SPECS` отдельно).
+  Env-параметры реранка — в таблице выше. Реранкер никогда не выбирается как модель эмбеддингов
+  (`RERANKER_SPECS` отдельно).
 - Скорость: короткие чанки пакуются в общий M-проход (десятки chunks/s), длинные
   512-токенные — ~1.8 chunks/s (e5) / ~3.0 chunks/s (Qwen3 после оптимизации host-части,
   этап 2.5; см. `docs/RESULTS.md`); для первого бэкфилла большого репозитория это минуты,
@@ -273,41 +353,49 @@ engine\build\win\Release\gemm_bench.exe `
   Запрос по умолчанию с реранком top-20 занимает ~1.4–1.5 с (top-20 пар на NPU + host;
   после этапа 2.6 было ~1.7–1.8 с); без реранка (или с `NPU_RAG_RERANK=0`) — ~55 мс на
   Qwen3-эмбеддинг запроса.
-- Пути/процессы при необходимости переопределяются: `NPU_RAG_ENGINE_EXE`,
-  `NPU_RAG_KERNELS_DIR`, `NPU_RAG_TOKENIZER_PYTHON` (по умолчанию
-  `$HOME\fastflow\Scripts\python.exe`).
+- Пути к исполняемым файлам, кернелам и Python переопределяются переменными
+  `NPU_RAG_ENGINE_EXE`, `NPU_RAG_KERNELS_DIR`, `NPU_RAG_TOKENIZER_PYTHON` (см. таблицу выше).
 
 ## Подключение в OpenCode (V2)
 
-Уже добавлено в `~/.config/opencode/opencode.jsonc`:
+Добавьте в `~/.config/opencode/opencode.jsonc` (или в проектный `opencode.jsonc`):
 
 ```jsonc
 {
+  "$schema": "https://opencode.ai/config.json",
   "mcp": {
     "servers": {
       "npu-rag": {
         "type": "local",
         "command": [
-          "C:\\Users\\puzii\\fastflow\\Scripts\\python.exe",
-          "C:\\Users\\puzii\\IdeaProjects\\phoenix-mcp\\server\\npu_rag_mcp\\__main__.py"
+          "<fastflow>\\Scripts\\python.exe",
+          "<repo>\\server\\npu_rag_mcp\\__main__.py"
         ],
-        "protocol": "legacy"
+        "protocol": "legacy",
+        "environment": {
+          "NPU_RAG_EMBED_MODEL": "qwen3-embedding-0.6b",
+          "NPU_RAG_RERANK": "1",
+          "NPU_RAG_RERANK_TOP": "20",
+          "NPU_RAG_RERANK_MAX_TOKENS": "512"
+        }
       }
     }
   }
 }
 ```
 
-- `cwd` не задан → OpenCode запускает сервер в каталоге проекта, индекс привязан к workspace;
+- `<fastflow>` — каталог fastflow Python (обычно `$HOME\fastflow`), `<repo>` — каталог этого репозитория; в JSON обратные слэши удваиваются (`\\`);
+- `environment` необязателен: значения строковые, можно задать любые `NPU_RAG_*` из таблиц в разделе «Запуск и параметры»; наследуется и окружение самого OpenCode;
+- `cwd` не задан → OpenCode запускает сервер в каталоге проекта, индекс привязан к workspace (можно зафиксировать, например `"cwd": "<repo>"`);
 - `protocol: "legacy"` — без пробного `server/discover` (2026-07-28), сервер реализует классический
   `initialize` + newline-delimited JSON-RPC;
 - в Code Mode инструменты доступны как `tools.npu_rag.rag_search(...)`, `rag_index`, `rag_status`;
-- конфиг применяется без перезапуска OpenCode.
+- конфиг применяется без перезапуска OpenCode; проверка подключения — `opencode mcp list`.
 
 Пример вывода `rag_search` (гибридный режим + реранк):
 
 ```text
-rag_search "How do I shut down the background daemon cleanly so NPU resources are released?" · 5 result(s) · hybrid BM25+vector RRF (AND+OR) · rerank Qwen3-Reranker-0.6B 16→5 [tok 0.6ms, engine 1586ms, npu 1186ms, host 400ms] · vectors 16/16 Qwen3-Embedding-0.6B · [tok 0.2ms, engine 58.2ms, embed 58.0ms, cosine 0.12ms] · index: ready · 16 files, 16 chunks
+rag_search "How do I shut down the background daemon cleanly so NPU resources are released?" · 5 result(s) · hybrid BM25+vector RRF (AND+OR) · rerank Qwen3-Reranker-0.6B 16→5 [tok 0.6ms, engine 1369ms, npu 1134ms, host 234ms] · vectors 16/16 Qwen3-Embedding-0.6B · [tok 0.2ms, engine 58.2ms, embed 58.0ms, cosine 0.12ms] · index: ready · 16 files, 16 chunks
 
 1. docs/shutdown.md:1-3  score=0.9999 (rr #1 + rrf #1 + bm25 #1 + vec 0.782 #1) · Graceful daemon termination
    # Graceful daemon termination
@@ -318,10 +406,73 @@ rag_search "How do I shut down the background daemon cleanly so NPU resources ar
 При отсутствии движка/векторов заголовок содержит `BM25 lexical (AND)` и причину, например
 `vector: model changed: vectors=..., engine=... · vectors 0/10 (backfilling)`.
 
+## Проверка и замеры
+
+Требуется `fastflow` Python (`numpy`, `tokenizers`); скрипты `verify_*` и `bench_*` работают с уже запущенным демоном, а MCP-скрипты (`verify_mcp_hybrid.py`, `verify_mcp_rerank.py`, `bench_mcp_long_chunks.py`) сами запускают и останавливают демон на порту 17653 (он должен быть свободен) во временном `NPU_RAG_HOME`. Команды выполняются из корня репозитория.
+
+```powershell
+# демон e5-small (порт 17653): сверка /embed, /search и бенчмарки
+Start-Process engine\build\win\Release\npu-encoder.exe `
+  -ArgumentList "--model-dir","models\multilingual-e5-small","--no-reranker","--port","17653"
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_e5.py --url http://127.0.0.1:17653
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_e5_http.py --url http://127.0.0.1:17653 --iters 20
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_search.py --url http://127.0.0.1:17653 --vectors 2000 --iters 20
+# остановить перед MCP-скриптами (они занимают порт 17653):
+Invoke-RestMethod -Method Post http://127.0.0.1:17653/shutdown
+
+# демон Qwen3-Embedding (порт 17654)
+Start-Process engine\build\win\Release\npu-encoder.exe `
+  -ArgumentList "--model-dir","models\Qwen3-Embedding-0.6B","--no-reranker","--port","17654"
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_qwen3.py --url http://127.0.0.1:17654
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_qwen3_http.py --url http://127.0.0.1:17654 --iters 20
+# остановить перед запуском демона с реранкером на том же порту:
+Invoke-RestMethod -Method Post http://127.0.0.1:17654/shutdown
+
+# демон Qwen3-Embedding + Qwen3-Reranker (порт 17654)
+Start-Process engine\build\win\Release\npu-encoder.exe `
+  -ArgumentList "--model-dir","models\Qwen3-Embedding-0.6B","--reranker-dir","models\Qwen3-Reranker-0.6B","--port","17654"
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_reranker.py --url http://127.0.0.1:17654 --iters 5
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_rerank_http.py --url http://127.0.0.1:17654 --iters 5 --warmup 2
+# после проверок: Invoke-RestMethod -Method Post http://127.0.0.1:17654/shutdown
+
+# сквозная проверка MCP (автостарт/остановка демона на 17653 во временном NPU_RAG_HOME)
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_hybrid.py --model e5-small --iters 5
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_hybrid.py --model qwen3-embedding-0.6b --iters 5
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\verify_mcp_rerank.py --iters 5
+& "$HOME\fastflow\Scripts\python.exe" engine\tools\bench_mcp_long_chunks.py --model qwen3-embedding-0.6b --chunks 16
+
+# кернел: strict-верификация всех 12 режимов (ones+full) до тайминга + замеры
+engine\build\win\Release\unified_bench.exe --preset e5 --kernels-dir engine\build\kernels --iters 30
+engine\build\win\Release\unified_bench.exe --preset qwen3 --kernels-dir engine\build\kernels --iters 30
+# только верификация без тайминга: --verify-only; один режим: --mode 0..11
+
+# standalone-замер одной формы (после build_kernels.py --kind standalone)
+engine\build\win\Release\gemm_bench.exe `
+  --xclbin engine\build\kernels\gemm_i8_64x384x1152_64x64x32.xclbin `
+  --inst engine\build\kernels\gemm_i8_64x384x1152_64x64x32.bin `
+  --m 64 --k 384 --n 1152 --tile 64,64,32 --scale-mode full
+```
+
+Основные параметры проверок и замеров (`--help` у каждого скрипта):
+
+| Скрипт | Параметры (по умолчанию) | Что делает |
+|---|---|---|
+| `verify_e5.py` | `--url` (17653), `--model-dir` (`models\multilingual-e5-small`), `--min-cos` (0.99) | сверка `/embed` e5 с numpy fp32-эталоном (cosine, batch==single, top-1) |
+| `verify_qwen3.py` | `--url` (17654), `--model-dir` (`models\Qwen3-Embedding-0.6B`), `--min-cos` (0.95), `--min-batch-cos` (0.99999) | сверка `/embed` Qwen3 с fp32-эталоном |
+| `verify_reranker.py` | `--url` (17654), `--reranker-dir` (`models\Qwen3-Reranker-0.6B`), `--max-logit-diff` (2.0), `--min-corr` (0.98), `--min-batch-eps` (1e-5), `--iters` (5) | сверка `/rerank` с fp32-эталоном (logit diff, корреляция, порядок, batch==single, ошибки) |
+| `verify_search.py` | `--url` (17653), `--model-dir` (по arch из `/health`), `--vectors` (2000), `--iters` (20), `--k` (10) | сверка `/search` с numpy cosine на fp16-sidecar + ошибки/латентность |
+| `verify_mcp_hybrid.py` | `--model` (`e5-small` или `qwen3-embedding-0.6b`, по умолчанию `e5-small`), `--url` (17653), `--iters` (5) | сквозная проверка MCP: старт <2 с, автостарт демона, бэкфилл, RRF, path-фильтр, инкремент |
+| `verify_mcp_rerank.py` | `--model` (`qwen3-embedding-0.6b`), `--url` (17653), `--iters` (5) | сквозная проверка MCP + реранкер: shared ctx, RRF→rerank, fallback, замеры |
+| `bench_e5_http.py`, `bench_qwen3_http.py` | `--url` (17653 / 17654), `--iters` (20), `--warmup` (3), `--model-dir` | медиана/p90 `/embed` по формам и батчам |
+| `bench_rerank_http.py` | `--url` (17654), `--iters` (3), `--warmup` (1) | медиана/p90 `/rerank` (пары 128..512 токенов, до 20×512) |
+| `bench_mcp_long_chunks.py` | `--model` (`e5-small`), `--url` (17653), `--chunks` (16) | пропускная способность бэкфилла на 512-токенных чанках |
+| `unified_bench.exe` | `--preset` (`e5`\|`qwen3`, по умолчанию `e5`), `--kernels-dir` (`engine/build/kernels`), `--mode` (0..11), `--iters` (30), `--warmup` (3), `--seed` (42), `--no-verify`, `--verify-only`, `--no-switch` | strict verify всех/одного режимов (`ones`+`full`) и замеры kernel-only/e2e + switch cost |
+| `gemm_bench.exe` | `--xclbin`, `--inst`, `--m`, `--k`, `--n`, `--tile`, `--iters`, `--warmup`, `--seed`, `--scale-mode` (`ones`\|`small`\|`full`), `--no-verify` | verify + замер одной standalone-формы через `npu_xdna_bridge` |
+
 ## Тесты
 
 ```powershell
-cd C:\Users\puzii\IdeaProjects\phoenix-mcp
+cd <repo>
 & "$HOME\fastflow\Scripts\python.exe" -m unittest discover -s tests -v
 ```
 

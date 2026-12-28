@@ -43,7 +43,7 @@
 
 | Вопрос | Решение |
 |---|---|
-| Каталог проекта | `C:\Users\puzii\IdeaProjects\phoenix-mcp`, пакет/сервер `npu-rag-mcp` |
+| Каталог проекта | локальный репозиторий `phoenix-mcp` (`<repo>`), пакет/сервер `npu-rag-mcp` |
 | Этап 1 | Рабочий MCP сразу: Python 3.13 (`fastflow`), stdlib-only, лексический поиск на SQLite FTS5/BM25 |
 | Этап 2 | Свой NPU-движок энкодера в `phoenix-mcp/engine` (движок + кернелы здесь) |
 | Что берём из `npu` | Рантайм `npu_xdna_bridge` и XRT-заголовки/библиотека/DLL вендорены в `engine/third_party/` (копия исходников; сборка и запуск без `../npu`); протоколы сборки кернелов и верификации |
@@ -143,13 +143,14 @@ phoenix-mcp/
 
 ```jsonc
 {
+  "$schema": "https://opencode.ai/config.json",
   "mcp": {
     "servers": {
       "npu-rag": {
         "type": "local",
         "command": [
-          "C:\\Users\\puzii\\fastflow\\Scripts\\python.exe",
-          "C:\\Users\\puzii\\IdeaProjects\\phoenix-mcp\\server\\npu_rag_mcp\\__main__.py"
+          "<fastflow>\\Scripts\\python.exe",
+          "<repo>\\server\\npu_rag_mcp\\__main__.py"
         ],
         "protocol": "legacy"
       }
@@ -158,7 +159,8 @@ phoenix-mcp/
 }
 ```
 
-- Конфиг глобальный `~/.config/opencode/opencode.jsonc`, применяется без рестарта.
+- `<fastflow>` — каталог fastflow Python (обычно `$HOME\fastflow`), `<repo>` — каталог репозитория; в JSON обратные слэши удваиваются; параметры (`NPU_RAG_*`) можно передать в `environment` или в окружении.
+- Конфиг глобальный `~/.config/opencode/opencode.jsonc` (или проектный), применяется без рестарта.
 - `cwd` по умолчанию = workspace проекта, из него вычисляется корень и hash индекса.
 - `protocol: "legacy"` — чтобы OpenCode не зондировал `server/discover` (2026-07-28) лишним процессом.
 - Проверка: `opencode mcp list` → `connected`, затем реальные вызовы `rag_search`/`rag_index`/`rag_status`.

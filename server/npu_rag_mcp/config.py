@@ -97,9 +97,20 @@ SPECIAL_LANG_BY_NAME = {
 
 
 def workspace_root() -> Path:
-    """Workspace root: env override or current working directory (set by OpenCode)."""
+    """Workspace root: env override or current working directory (set by OpenCode).
+
+    Refuses the user's home directory and drive/filesystem roots: OpenCode may
+    start the MCP server from the home folder, and indexing all of it creates a
+    huge useless index (400k+ files, >10 GB).
+    """
     raw = os.environ.get("NPU_RAG_WORKSPACE") or os.getcwd()
-    return Path(raw).resolve()
+    root = Path(raw).expanduser().resolve()
+    if root == Path.home().resolve() or root.parent == root:
+        raise RuntimeError(
+            f"refusing to use {root} as RAG workspace (home/drive root); "
+            "open a project directory or set NPU_RAG_WORKSPACE"
+        )
+    return root
 
 
 def data_home() -> Path:

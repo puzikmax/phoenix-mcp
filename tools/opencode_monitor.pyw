@@ -881,6 +881,12 @@ class Collector:
             else:
                 ws_raw = self._read_index_workspace(db_path)
                 ws_path = Path(ws_raw) if ws_raw else Path(child.name)
+                try:
+                    resolved_ws = ws_path.expanduser().resolve()
+                except OSError:
+                    resolved_ws = ws_path
+                if resolved_ws == Path.home().resolve() or resolved_ws.parent == resolved_ws:
+                    continue  # never list accidental home/drive-root indexes
                 desired[key] = (ws_path, child)
         if self._selected_key not in desired:
             cur = self._monitors.get(self._selected_key)

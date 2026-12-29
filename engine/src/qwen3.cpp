@@ -71,6 +71,16 @@ inline float bf16_to_f32(uint16_t b) {
   return f;
 }
 
+inline void bf16_row_to_f32(const uint16_t* src, int n, float* dst) {
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    const __m256i u = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
+    _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(u));
+  }
+  for (; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+}
+
 struct LinearW {
   int K = 0, N = 0;
   std::vector<int8_t> q;     // [N, K] row-major int8
@@ -329,7 +339,7 @@ void quantize_rows(const void* src, const std::string& dtype, int rows, int cols
   const uint16_t* p = static_cast<const uint16_t*>(src);
   for (int r = 0; r < rows; ++r) {
     const uint16_t* row = p + static_cast<size_t>(r) * cols;
-    for (int k = 0; k < cols; ++k) tmp[static_cast<size_t>(k)] = bf16_to_f32(row[k]);
+    bf16_row_to_f32(row, cols, tmp.data());
     quantize_row(tmp.data(), cols, out + static_cast<size_t>(r) * cols, scale[r]);
   }
 }
@@ -763,7 +773,7 @@ bool read_f32_vec(const st::File& f, const std::string& name, int n, std::vector
     std::memcpy(dst.data(), p, static_cast<size_t>(n) * sizeof(float));
   } else {
     const uint16_t* u = static_cast<const uint16_t*>(p);
-    for (int i = 0; i < n; ++i) dst[static_cast<size_t>(i)] = bf16_to_f32(u[i]);
+    bf16_row_to_f32(u, n, dst.data());
   }
   return true;
 }
@@ -807,8 +817,10 @@ struct Qwen3Core {
   std::string model_dir, kernels_dir, tensor_pfx;
   bool rerank_task = false;
 
-  // Host weights.
-  const void* embed_data = nullptr;  // [vocab, H] BF16/F32 inside mapping
+  // Host weights. embed_data points into st's lazy file mapping; st stays
+  // mapped for the model lifetime because token lookups still read it, while
+  // the uploaded linear weight copies are released after create_npu().
+  const void* embed_data = nullptr;  // [vocab, H] BF16/F32 inside st mapping
   std::string embed_dtype;
   std::vector<float> head_yes, head_no;  // reranker scoring rows (fp32)
   std::vector<float> final_norm_w;
@@ -976,7 +988,7 @@ bool Qwen3Core::load_host(std::string& err) {
       } else {
         const uint16_t* src =
             static_cast<const uint16_t*>(embed_data) + static_cast<size_t>(row) * H;
-        for (int h = 0; h < H; ++h) dst[static_cast<size_t>(h)] = bf16_to_f32(src[h]);
+        bf16_row_to_f32(src, H, dst.data());
       }
     };
     read_embed_row(kRerankTrueTokenId, head_yes);
@@ -1192,7 +1204,7 @@ bool Qwen3Core::GroupRunner::init(Qwen3Core* model, GroupScratch* scratch_buf, i
       } else {
         const uint16_t* src =
             static_cast<const uint16_t*>(m->embed_data) + static_cast<size_t>(id) * H;
-        for (int h = 0; h < H; ++h) xr[h] = bf16_to_f32(src[h]);
+        bf16_row_to_f32(src, H, xr);
       }
     }
   }

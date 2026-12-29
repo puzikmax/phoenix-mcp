@@ -455,6 +455,15 @@ def do_search(
             except Exception:  # noqa: BLE001
                 pass
 
+    # A quick git check refreshes 1-3 changed files synchronously; larger change
+    # sets wake the background worker and leave the index as-is for this search.
+    refresh = getattr(indexer, "refresh_for_search", None)
+    if callable(refresh):
+        try:
+            refresh()
+        except Exception:  # noqa: BLE001 - stale refresh must never break search
+            pass
+
     cand_k = min(config.HYBRID_CAND_MAX, max(k * 4, config.HYBRID_CAND_MIN)) if embedder else k
     path_filter = (path or "").strip() or None
     results = store.search_bm25(terms, k=cand_k, path_filter=path_filter, match="and")

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import os
+import subprocess
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _helpers import write
 
-from npu_rag_mcp.indexer import Indexer
+from npu_rag_mcp.indexer import Indexer, _git_status_changed
 from npu_rag_mcp.search import do_search, query_terms
 from npu_rag_mcp.store import Store
 
@@ -112,6 +115,72 @@ class IncrementalTests(WorkspaceFixture):
         self.assertIn("docs/guide.md", do_search(self.store, self.indexer, "quuxbar"))
         # src/other.py was outside the requested scope -> unchanged in index.
         self.assertEqual(self.store.search_bm25(["skipped_scope_token"], 5), [])
+
+
+class LiveReindexTests(WorkspaceFixture):
+    def test_search_refreshes_modified_file_before_query(self) -> None:
+        write(
+            self.root / "src" / "other.py",
+            "def unrelated_helper():\n    return 45\n"
+            "def instant_live_token():\n    return 1\n",
+        )
+        with mock.patch.dict(
+            os.environ, {"NPU_RAG_LIVE_REINDEX_COOLDOWN": "0"}
+        ), mock.patch(
+            "npu_rag_mcp.indexer._git_status_changed",
+            return_value=["src/other.py"],
+        ):
+            out = do_search(self.store, self.indexer, "instant_live_token")
+        self.assertIn("src/other.py", out)
+
+    def test_search_refreshes_deleted_file_before_query(self) -> None:
+        (self.root / "src" / "other.py").unlink()
+        with mock.patch.dict(
+            os.environ, {"NPU_RAG_LIVE_REINDEX_COOLDOWN": "0"}
+        ), mock.patch(
+            "npu_rag_mcp.indexer._git_status_changed",
+            return_value=["src/other.py"],
+        ):
+            out = do_search(self.store, self.indexer, "unrelated_helper")
+        self.assertNotIn("src/other.py", out)
+
+    def test_large_change_set_wakes_background_worker(self) -> None:
+        paths = []
+        for i in range(4):
+            rel = f"src/live_extra_{i}.py"
+            write(self.root / rel, f"def live_extra_symbol_{i}():\n    return {i}\n")
+            paths.append(rel)
+        with mock.patch.dict(
+            os.environ, {"NPU_RAG_LIVE_REINDEX_COOLDOWN": "0"}
+        ), mock.patch(
+            "npu_rag_mcp.indexer._git_status_changed", return_value=paths
+        ), mock.patch.object(self.indexer, "trigger") as trigger:
+            res = self.indexer.refresh_for_search()
+        self.assertTrue(res["background"])
+        self.assertEqual(res["updated"], 0)
+        trigger.assert_called_once_with()
+        self.assertEqual(self.store.search_bm25(["live_extra_symbol_0"], 5), [])
+
+    def test_git_status_parsing_and_timeout_fallback(self) -> None:
+        (self.root / ".git").mkdir()
+        proc = subprocess.CompletedProcess(
+            args=["git"],
+            returncode=0,
+            stdout=b" M src/other.py\x00?? docs/new.md\x00 D src/old.py\x00",
+        )
+        with mock.patch("npu_rag_mcp.indexer.subprocess.run", return_value=proc):
+            paths = _git_status_changed(self.root, 0.08)
+        self.assertEqual(paths, ["src/other.py", "docs/new.md", "src/old.py"])
+        with mock.patch(
+            "npu_rag_mcp.indexer.subprocess.run",
+            side_effect=subprocess.TimeoutExpired("git", 0.08),
+        ):
+            self.assertIsNone(_git_status_changed(self.root, 0.08))
+        with mock.patch(
+            "npu_rag_mcp.indexer._git_status_changed", return_value=None
+        ):
+            out = do_search(self.store, self.indexer, "load model")
+        self.assertIn("src/model_loader.py", out)
 
 
 if __name__ == "__main__":

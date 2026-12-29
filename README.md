@@ -274,13 +274,17 @@ python tools\opencode_monitor.pyw --once
 | `NPU_RAG_RERANK_TIMEOUT` | `120` | таймаут `/rerank`, с |
 | `NPU_RAG_RERANK_INSTRUCTION` | инструкция из карточки модели | инструкция в шаблоне пары |
 | `NPU_RAG_RERANK_CACHE` | `1` | `0` — выключить SQLite-кэш скоров реранкера |
-| `NPU_RAG_RERANK_CACHE_MAX` | `50000` (100..1000000) | лимит записей кэша (LRU по `last_used_at`) |
+| `NPU_RAG_RERANK_CACHE_MAX` | `10000` (100..1000000) | лимит записей кэша (LRU по `last_used_at`) |
 | `NPU_RAG_RERANK_BATCH` | `8` (0..50) | кандидатов в одном `/rerank`-запросе; `0` — один запрос на весь пул |
 | `NPU_RAG_RERANK_EARLY_EXIT` | `1` | `0` — выключить ранний выход после уверенного top-1 |
 | `NPU_RAG_RERANK_EARLY_MIN_SCORE` | `0.80` | минимальный score top-1 для раннего выхода |
 | `NPU_RAG_RERANK_EARLY_MARGIN` | `0.30` | минимальный отрыв top-1 от top-2 (по sigmoid-score) |
 | `NPU_RAG_RERANK_BUCKET` | `1` | усечение пар 257..288→256 для упаковки 2×M=256 в M=512 (при `MAX_TOKENS=512`) |
 | `NPU_RAG_RERANK_BUCKET_SLACK` | `32` (0..128) | насколько токенов выше 256 допускается усечение тела документа |
+| `NPU_RAG_LIVE_REINDEX` | `1` | `0` — выключить быструю доиндексацию изменённых файлов перед `rag_search` |
+| `NPU_RAG_GIT_STATUS_TIMEOUT_MS` | `80` (5..2000) | таймаут `git status --porcelain -z` при live-reindex, мс |
+| `NPU_RAG_LIVE_REINDEX_COOLDOWN` | `0.5` (0..30) | минимальный интервал между live-reindex проверками, с |
+| `NPU_RAG_LIVE_REINDEX_MAX_FILES` | `3` (1..20) | сколько изменённых файлов обновлять синхронно; больше — будить фоновый воркер |
 
 ### Переменные окружения демона/движка
 

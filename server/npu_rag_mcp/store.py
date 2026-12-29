@@ -292,15 +292,29 @@ class Store:
                     "logit_diff=excluded.logit_diff, last_used_at=excluded.last_used_at",
                     [(k, s, d, now, now) for k, s, d, now in items],
                 )
-            max_entries = config.rerank_cache_max_entries()
-            count = int(self._conn.execute("SELECT COUNT(*) FROM rerank_cache").fetchone()[0])
-            if count > max_entries:
-                with self._conn:
-                    self._conn.execute(
-                        "DELETE FROM rerank_cache WHERE key IN ("
-                        "SELECT key FROM rerank_cache ORDER BY last_used_at ASC, key ASC LIMIT ?)",
-                        (count - max_entries,),
-                    )
+            self.rerank_cache_prune()
+
+    def rerank_cache_prune(self, max_entries: int | None = None) -> int:
+        """Trims least-recently-used cache rows above the configured cap."""
+        cap = (
+            config.rerank_cache_max_entries()
+            if max_entries is None
+            else max(0, int(max_entries))
+        )
+        with self._lock:
+            count = int(
+                self._conn.execute("SELECT COUNT(*) FROM rerank_cache").fetchone()[0]
+            )
+            if count <= cap:
+                return 0
+            excess = count - cap
+            with self._conn:
+                cur = self._conn.execute(
+                    "DELETE FROM rerank_cache WHERE key IN ("
+                    "SELECT key FROM rerank_cache ORDER BY last_used_at ASC, key ASC LIMIT ?)",
+                    (excess,),
+                )
+            return int(cur.rowcount) if cur.rowcount is not None else excess
 
     def rerank_cache_count(self) -> int:
         with self._lock:

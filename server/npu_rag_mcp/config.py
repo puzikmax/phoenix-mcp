@@ -378,9 +378,9 @@ def rerank_cache_enabled() -> bool:
 
 def rerank_cache_max_entries() -> int:
     try:
-        v = int(os.environ.get("NPU_RAG_RERANK_CACHE_MAX", "50000"))
+        v = int(os.environ.get("NPU_RAG_RERANK_CACHE_MAX", "10000"))
     except ValueError:
-        v = 50000
+        v = 10000
     return max(100, min(1_000_000, v))
 
 
@@ -423,6 +423,33 @@ def rerank_bucket_slack() -> int:
     except ValueError:
         v = 32
     return max(0, min(128, v))
+
+
+# --- live pre-search reindex of changed files ---------------------------------
+
+
+def live_reindex_enabled() -> bool:
+    return _env_bool("NPU_RAG_LIVE_REINDEX", True)
+
+
+def live_reindex_timeout_ms() -> int:
+    try:
+        v = int(os.environ.get("NPU_RAG_GIT_STATUS_TIMEOUT_MS", "80"))
+    except ValueError:
+        v = 80
+    return max(5, min(2000, v))
+
+
+def live_reindex_cooldown() -> float:
+    return max(0.0, min(30.0, _env_float("NPU_RAG_LIVE_REINDEX_COOLDOWN", 0.5)))
+
+
+def live_reindex_max_sync_files() -> int:
+    try:
+        v = int(os.environ.get("NPU_RAG_LIVE_REINDEX_MAX_FILES", "3"))
+    except ValueError:
+        v = 3
+    return max(1, min(20, v))
 
 
 # Reranker model registry (separate from embedding MODEL_SPECS so it can never

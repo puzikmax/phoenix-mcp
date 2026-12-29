@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _helpers import write
+from _helpers import wait_idle, write
 
 from npu_rag_mcp import config, vectors
 from npu_rag_mcp.embeddings import EmbeddingService, _pack_rerank_inputs
@@ -288,6 +288,53 @@ class RerankPoolTests(unittest.TestCase):
             self.assertEqual(_rerank_pool_size(3, bm25, vec_diff), 20)
         with mock.patch.dict(os.environ, {"NPU_RAG_RERANK": "0"}):
             self.assertEqual(_rerank_pool_size(3, bm25, vec), 3)
+
+
+class RerankCachePruneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name) / "ws"
+        self.root.mkdir()
+        self.store = Store(Path(self._tmp.name) / "idx" / "index.sqlite")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._tmp.cleanup()
+
+    def test_default_cache_cap_is_10k(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NPU_RAG_RERANK_CACHE_MAX", None)
+            self.assertEqual(config.rerank_cache_max_entries(), 10000)
+
+    def test_lru_prune_keeps_recent_and_bumps_hits(self) -> None:
+        with mock.patch.dict(os.environ, {"NPU_RAG_RERANK_CACHE_MAX": "100"}):
+            self.store.rerank_cache_put_many(
+                [(f"k{i:03d}", 0.5, 0.1) for i in range(100)]
+            )
+            time.sleep(0.05)
+            self.assertIn("k000", self.store.rerank_cache_get(["k000"]))
+            time.sleep(0.05)
+            self.store.rerank_cache_put_many([("k100", 0.6, 0.2)])
+            self.assertEqual(self.store.rerank_cache_count(), 100)
+            self.assertIn("k000", self.store.rerank_cache_get(["k000"]))
+            self.assertNotIn("k001", self.store.rerank_cache_get(["k001"]))
+            self.assertIn("k100", self.store.rerank_cache_get(["k100"]))
+
+    def test_background_index_scan_prunes_cache(self) -> None:
+        with mock.patch.dict(os.environ, {"NPU_RAG_RERANK_CACHE_MAX": "150"}):
+            self.store.rerank_cache_put_many(
+                [(f"old{i:03d}", 0.5, 0.1) for i in range(150)]
+            )
+        self.assertEqual(self.store.rerank_cache_count(), 150)
+        with mock.patch.dict(os.environ, {"NPU_RAG_RERANK_CACHE_MAX": "100"}):
+            indexer = Indexer(self.store, self.root)
+            indexer.start()
+            try:
+                self.assertTrue(indexer.initial_ready.wait(8))
+                wait_idle(indexer)
+            finally:
+                indexer.stop()
+        self.assertEqual(self.store.rerank_cache_count(), 100)
 
 
 class EmbeddingFixture(unittest.TestCase):

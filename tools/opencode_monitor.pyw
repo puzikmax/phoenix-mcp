@@ -234,7 +234,7 @@ def expected_models() -> dict:
         "rerank_name": rr_name,
         "embed_enabled": _env_bool("NPU_RAG_EMBED", True),
         "cache_enabled": _env_bool("NPU_RAG_RERANK_CACHE", True),
-        "cache_max": _env_int("NPU_RAG_RERANK_CACHE_MAX", 50000, 100, 1_000_000),
+        "cache_max": _env_int("NPU_RAG_RERANK_CACHE_MAX", 10000, 100, 1_000_000),
     }
 
 

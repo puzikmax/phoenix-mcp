@@ -54,6 +54,43 @@ def _git_ls_files(root: Path) -> list[str] | None:
     return [p for p in raw.split("\0") if p]
 
 
+def _git_status_changed(root: Path, timeout: float) -> list[str] | None:
+    """Fast best-effort list of changed paths from `git status --porcelain -z`."""
+    if not (root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ],
+            capture_output=True,
+            timeout=max(0.005, float(timeout)),
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    changed: list[str] = []
+    for raw in proc.stdout.split(b"\0"):
+        if len(raw) < 4 or raw[2:3] != b" ":
+            continue
+        code = raw[:2]
+        if code == b"!!":
+            continue
+        rel = raw[3:].decode("utf-8", errors="replace").replace("\\", "/")
+        if rel:
+            changed.append(rel)
+    return changed
+
+
 def _walk_files(root: Path) -> list[str]:
     out: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
@@ -72,6 +109,9 @@ class Indexer(threading.Thread):
         self.root = root
         self._on_change = on_change
         self._cond = threading.Condition()
+        self._scan_lock = threading.Lock()
+        self._live_lock = threading.Lock()
+        self._last_live_check = 0.0
         # Initial request: full incremental scan on startup (cheap if index is fresh).
         self._pending: dict[str, Any] | None = {"paths": None, "force": False}
         self._stop_flag = False
@@ -139,7 +179,8 @@ class Indexer(threading.Thread):
                 req = self._pending
                 self._pending = None
             try:
-                self._run_scan(req["paths"], req["force"])
+                with self._scan_lock:
+                    self._run_scan(req["paths"], req["force"])
                 self._set(last_error=None)
             except Exception as exc:  # noqa: BLE001 - keep the worker alive
                 msg = f"{type(exc).__name__}: {exc}"
@@ -191,6 +232,128 @@ class Indexer(threading.Thread):
                 prefixes.append(rel.rstrip("/"))
         # If a prefix is a file, keep as-is; _in_scope matches both exact files and subdirs.
         return prefixes or []
+
+    def _apply_file(self, rel: str) -> str:
+        """Indexes one file or deletes its stale rows; returns updated/deleted."""
+        full = self.root / rel
+        try:
+            st = full.stat()
+            data = full.read_bytes()
+        except OSError:
+            self.store.delete_paths([rel])
+            return "deleted"
+        lang = language_for(rel)
+        chunks: list[Chunk] = []
+        if b"\x00" not in data[:8192]:
+            text = data.decode("utf-8", errors="replace")
+            chunks = chunk_text(text, lang)
+        self.store.replace_file(rel, st.st_mtime_ns, st.st_size, lang, chunks)
+        return "updated"
+
+    def refresh_for_search(self) -> dict[str, Any]:
+        """Best-effort synchronous refresh of a few git-modified files before search.
+
+        Only 1..max_sync files are updated inline (lexical index only; embeddings
+        still catch up in the background via `on_change`). Bigger change sets wake
+        the background worker instead of delaying the search.
+        """
+        out: dict[str, Any] = {
+            "checked": False,
+            "updated": 0,
+            "deleted": 0,
+            "background": False,
+            "skipped": "",
+        }
+        if not config.live_reindex_enabled() or self._stop_flag:
+            out["skipped"] = "disabled"
+            return out
+        if not self.initial_ready.is_set():
+            out["skipped"] = "not_ready"
+            return out
+        now = time.monotonic()
+        with self._live_lock:
+            if now - self._last_live_check < config.live_reindex_cooldown():
+                out["skipped"] = "cooldown"
+                return out
+            self._last_live_check = now
+        if not self._scan_lock.acquire(blocking=False):
+            out["skipped"] = "busy"
+            return out
+        changed_done = False
+        try:
+            out["checked"] = True
+            changed_paths = _git_status_changed(
+                self.root, config.live_reindex_timeout_ms() / 1000.0
+            )
+            if changed_paths is None:
+                out["skipped"] = "no_git"
+                return out
+            if not changed_paths:
+                return out
+            existing = self.store.get_files_meta()
+            pending: list[tuple[str, bool]] = []
+            seen: set[str] = set()
+            for raw_rel in changed_paths:
+                rel = raw_rel.replace("\\", "/")
+                if (
+                    not rel
+                    or rel in seen
+                    or Path(rel).is_absolute()
+                    or ".." in Path(rel).parts
+                ):
+                    continue
+                seen.add(rel)
+                full = self.root / rel
+                try:
+                    st = full.stat() if full.is_file() else None
+                except OSError:
+                    st = None
+                if (
+                    st is None
+                    or not _rel_allowed(rel)
+                    or st.st_size <= 0
+                    or st.st_size > config.MAX_FILE_BYTES
+                ):
+                    if rel in existing:
+                        pending.append((rel, False))
+                    continue
+                meta = existing.get(rel)
+                if (
+                    meta is not None
+                    and meta[0] == st.st_mtime_ns
+                    and meta[1] == st.st_size
+                ):
+                    continue
+                pending.append((rel, True))
+            if not pending:
+                return out
+            if len(pending) > config.live_reindex_max_sync_files():
+                self.trigger()
+                out["background"] = True
+                return out
+            for rel, exists in pending:
+                if not exists:
+                    self.store.delete_paths([rel])
+                    out["deleted"] += 1
+                    changed_done = True
+                    continue
+                status = self._apply_file(rel)
+                if status == "updated":
+                    out["updated"] += 1
+                    changed_done = True
+                elif status == "deleted":
+                    out["deleted"] += 1
+                    changed_done = True
+            if changed_done:
+                self.store.meta_set("last_scan_finished_at", str(time.time()))
+        finally:
+            self._scan_lock.release()
+        if changed_done and self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:  # noqa: BLE001 - embedding wake must never kill search
+                pass
+        return out
 
     def _list_files(self) -> list[str]:
         files = _git_ls_files(self.root)
@@ -248,24 +411,14 @@ class Indexer(threading.Thread):
             self._set(done=done)
 
         for rel in changed:
-            full = self.root / rel
             self._set(current=rel)
-            try:
-                st = full.stat()
-                data = full.read_bytes()
-            except OSError:
-                self.store.delete_paths([rel])
-                done += 1
-                self._set(done=done)
-                continue
-            lang = language_for(rel)
-            chunks: list[Chunk] = []
-            if b"\x00" not in data[:8192]:
-                text = data.decode("utf-8", errors="replace")
-                chunks = chunk_text(text, lang)
-            self.store.replace_file(rel, st.st_mtime_ns, st.st_size, lang, chunks)
+            self._apply_file(rel)
             done += 1
             self._set(done=done)
 
         self.store.meta_set("last_scan_finished_at", str(time.time()))
+        try:
+            self.store.rerank_cache_prune()
+        except Exception:  # noqa: BLE001 - cache maintenance must not fail indexing
+            pass
         self._set(phase="idle", current="", finished_at=time.time())

@@ -1147,3 +1147,26 @@ Qwen3-Reranker-0.6B` (общий `hw_context`), MCP-код запускался 
   Топ-id и score совпали со старым последовательным кодом; отдельно проверен
   tie-ordering через границы чанков (`k=256`).
 - `verify_search.py` — PASS (`order_match=True`, `max_score_diff=0.0000005`).
+
+## Этап 2.14 — Python MCP: упаковка реранка, prefetch кэша, сужение пула, throttle sidecar
+
+- `server/npu_rag_mcp/embeddings.py`: перед отправкой misses в `/rerank`
+  последовательности сортируются two-pointer порядком («самая длинная + самая
+  короткая», пока сумма ≤ 512), чтобы движок упаковывал соседние пары в один
+  M=512-проход; `scores`/`logit_diffs` возвращаются в исходный порядок misses.
+  Добавлен `rerank_cache_lookup()` — один пакетный запрос в SQLite-кэш без
+  обращения к NPU.
+- `server/npu_rag_mcp/search.py`: `_rerank_candidates` сначала забирает все
+  попадания кэша через `rerank_cache_lookup()`, при уверенном top-1 сразу
+  завершает поиск без вызова NPU, а в батчи отправляет только реальные промахи.
+  Пул сужается с 20 до `min(pool, max(k, 6))`, когда BM25 #1 совпадает с
+  vector #1 и отрыв vector score от #2 ≥ 0.12. Для embedder-заглушек без
+  prefetch сохранён прежний путь.
+- `server/npu_rag_mcp/embeddings.py`: запись `vectors.bin` при backfill
+  выполняется не после каждого батча, а раз в 4 батча или ~2 с, с обязательным
+  финальным flush перед `idle`, при stale-чистке и остановке/ошибке.
+- **Проверки:** `unittest discover -s tests` — **63/63 OK** (добавлены тесты
+  упаковки/восстановления порядка, сужения пула, prefetch+0 NPU, батчей только
+  для misses и редкой записи sidecar); `verify_mcp_rerank.py` — PASS (в
+  заголовке fixture-запросов пул реранка теперь `6→k`); `verify_mcp_hybrid.py` —
+  PASS.

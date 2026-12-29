@@ -13,6 +13,7 @@ import base64
 import ctypes
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -24,6 +25,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -128,6 +130,100 @@ def clip_middle(text: str, max_len: int) -> str:
     left = (max_len - 1) // 2
     right = max_len - 1 - left
     return text[:left] + "…" + text[-right:]
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "off", "no", "")
+
+
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        value = default
+    return max(lo, min(hi, value))
+
+
+_SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def sparkline(values, width: int = 12) -> str:
+    """Compact unicode sparkline for the last `width` samples."""
+    data = [float(v) for v in values if v is not None]
+    if not data:
+        return "—"
+    data = data[-width:]
+    lo, hi = min(data), max(data)
+    if hi - lo < 1e-9:
+        return _SPARK_BLOCKS[3] * len(data)
+    span = hi - lo
+    return "".join(
+        _SPARK_BLOCKS[int(round((v - lo) / span * 7))] for v in data
+    )
+
+
+def percentile(values, pct: float) -> float | None:
+    """Nearest-rank percentile (pct in 0..100)."""
+    data = sorted(float(v) for v in values if v is not None)
+    if not data:
+        return None
+    if len(data) == 1:
+        return data[0]
+    rank = max(1, min(len(data), math.ceil(pct / 100.0 * len(data))))
+    return data[rank - 1]
+
+
+# Expected model configuration (same aliases/defaults as server/npu_rag_mcp/config.py).
+_EMBED_MODEL_INFO = {
+    "qwen3-embedding-0.6b": ("Qwen3-Embedding-0.6B", 1024),
+    "e5-small": ("multilingual-e5-small", 384),
+}
+_EMBED_MODEL_ALIASES = {
+    "qwen3": "qwen3-embedding-0.6b",
+    "qwen3-embedding-0.6b": "qwen3-embedding-0.6b",
+    "qwen3-embedding-0.6b-1024": "qwen3-embedding-0.6b",
+    "e5": "e5-small",
+    "e5-small": "e5-small",
+    "multilingual-e5-small": "e5-small",
+}
+_RERANK_MODEL_NAMES = {
+    "qwen3-reranker-0.6b": "Qwen3-Reranker-0.6B",
+    "qwen3-reranker": "Qwen3-Reranker-0.6B",
+    "qwen3reranker": "Qwen3-Reranker-0.6B",
+}
+
+
+def expected_models() -> dict:
+    """Models/options expected by the MCP layer from environment variables."""
+    raw_embed = os.environ.get(
+        "NPU_RAG_EMBED_MODEL", "qwen3-embedding-0.6b"
+    ).strip()
+    key = _EMBED_MODEL_ALIASES.get(raw_embed.lower()) or _EMBED_MODEL_ALIASES.get(raw_embed)
+    if key:
+        embed_name, embed_dim = _EMBED_MODEL_INFO[key]
+    else:
+        embed_name, embed_dim = (raw_embed or "Qwen3-Embedding-0.6B"), None
+    raw_rr = os.environ.get(
+        "NPU_RAG_RERANK_MODEL", "qwen3-reranker-0.6b"
+    ).strip()
+    rr_name = (
+        _RERANK_MODEL_NAMES.get(raw_rr.lower())
+        or _RERANK_MODEL_NAMES.get(raw_rr)
+        or raw_rr
+        or "Qwen3-Reranker-0.6B"
+    )
+    return {
+        "embed_name": embed_name,
+        "embed_dim": embed_dim,
+        "rerank_enabled": _env_bool("NPU_RAG_RERANK", True),
+        "rerank_name": rr_name,
+        "embed_enabled": _env_bool("NPU_RAG_EMBED", True),
+        "cache_enabled": _env_bool("NPU_RAG_RERANK_CACHE", True),
+        "cache_max": _env_int("NPU_RAG_RERANK_CACHE_MAX", 50000, 100, 1_000_000),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +496,7 @@ class EngineLogMonitor:
         self.offset = 0
         self.pending = b""
         self.stats: dict[str, dict] = {}
+        self.samples: dict[str, deque[float]] = {}
         self.last_request: dict | None = None
         self.last_event: dict | None = None
         self._reset_stats()
@@ -420,6 +517,7 @@ class EngineLogMonitor:
             "embed": self._empty_kind(),
             "rerank": self._empty_kind(),
         }
+        self.samples = {k: deque(maxlen=512) for k in self.stats}
         self.last_request = None
         self.last_event = None
 
@@ -448,6 +546,9 @@ class EngineLogMonitor:
                 if ms is not None:
                     st["total_ms"] += ms
                     st["ms_count"] += 1
+                    series = self.samples.get(kind)
+                    if series is not None:
+                        series.append(ms)
                 if npu_ms is not None:
                     st["total_npu_ms"] += npu_ms
                     st["npu_count"] += 1
@@ -540,8 +641,18 @@ class EngineLogMonitor:
         return True
 
     def snapshot(self) -> dict:
+        stats: dict[str, dict] = {}
+        for kind, values in self.stats.items():
+            item = dict(values)
+            series = self.samples.get(kind)
+            data = list(series) if series is not None else []
+            item["p50_ms"] = percentile(data, 50)
+            item["p90_ms"] = percentile(data, 90)
+            item["p99_ms"] = percentile(data, 99)
+            item["recent_ms"] = data[-24:]
+            stats[kind] = item
         return {
-            "stats": {k: dict(v) for k, v in self.stats.items()},
+            "stats": stats,
             "last_request": dict(self.last_request) if self.last_request else None,
             "last_event": dict(self.last_event) if self.last_event else None,
         }
@@ -587,6 +698,10 @@ class IndexMonitor:
             "embed_model": "",
             "embed_dim": None,
             "rerank_cache": None,
+            "rerank_cache_reused": None,
+            "rerank_cache_max": expected_models()["cache_max"],
+            "rerank_cache_enabled": expected_models()["cache_enabled"],
+            "rerank_cache_last_hit": None,
             "db_bytes": 0,
             "vectors_bytes": 0,
             "updated_at": None,
@@ -610,8 +725,18 @@ class IndexMonitor:
                     con.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0]
                 )
                 try:
-                    info["rerank_cache"] = int(
-                        con.execute("SELECT COUNT(*) FROM rerank_cache").fetchone()[0]
+                    row = con.execute(
+                        "SELECT COUNT(*), "
+                        "COALESCE(SUM(CASE WHEN last_used_at > created_at + 0.001 "
+                        "THEN 1 ELSE 0 END), 0), "
+                        "MAX(CASE WHEN last_used_at > created_at + 0.001 "
+                        "THEN last_used_at END) "
+                        "FROM rerank_cache"
+                    ).fetchone()
+                    info["rerank_cache"] = int(row[0] or 0)
+                    info["rerank_cache_reused"] = int(row[1] or 0)
+                    info["rerank_cache_last_hit"] = (
+                        float(row[2]) if row[2] is not None else None
                     )
                 except sqlite3.Error:
                     info["rerank_cache"] = None
@@ -694,6 +819,77 @@ class Collector:
     def request_health_soon(self) -> None:
         self._next_health_at = 0.0
 
+    @staticmethod
+    def _config_checks(
+        health: dict | None, index_info: dict | None, state: str
+    ) -> dict:
+        exp = expected_models()
+        issues: list[str] = []
+        checked = False
+        if isinstance(health, dict) and health:
+            checked = True
+            model = str(health.get("model") or "")
+            if not exp["embed_enabled"]:
+                issues.append("движок запущен, но NPU_RAG_EMBED=0")
+            elif exp["embed_name"] and model and model != exp["embed_name"]:
+                issues.append(
+                    f"движок: {model}, ожидается {exp['embed_name']} "
+                    "(NPU_RAG_EMBED_MODEL)"
+                )
+            exp_dim = exp["embed_dim"]
+            hdim = health.get("dim")
+            if exp_dim and hdim:
+                try:
+                    if int(hdim) != int(exp_dim):
+                        issues.append(f"движок: dim {hdim}, ожидается {exp_dim}")
+                except (TypeError, ValueError):
+                    pass
+            rr = health.get("reranker")
+            rr_loaded = isinstance(rr, dict) and bool(rr.get("loaded"))
+            if exp["rerank_enabled"]:
+                if not rr_loaded:
+                    issues.append("реранкер не загружен (NPU_RAG_RERANK=1)")
+                else:
+                    rr_model = str(rr.get("model") or "")
+                    if rr_model and rr_model != exp["rerank_name"]:
+                        issues.append(
+                            f"реранкер: {rr_model}, ожидается {exp['rerank_name']} "
+                            "(NPU_RAG_RERANK_MODEL)"
+                        )
+                    ctx = health.get("npu_contexts")
+                    if ctx is None:
+                        ctx = health.get("contexts")
+                    if (health.get("arch") == "qwen3" and ctx is not None
+                            and int(ctx) != 1):
+                        issues.append(
+                            f"контекстов NPU: {ctx}, ожидается 1 (общий для Qwen3)"
+                        )
+            elif rr_loaded:
+                issues.append("реранкер загружен, но NPU_RAG_RERANK=0")
+        if isinstance(index_info, dict) and index_info.get("present"):
+            checked = True
+            im = str(index_info.get("embed_model") or "")
+            if im and exp["embed_name"] and im != exp["embed_name"]:
+                issues.append(
+                    f"индекс: {im}, ожидается {exp['embed_name']} — нужен пересчёт"
+                )
+            idim = index_info.get("embed_dim") or index_info.get("vec_dim")
+            if exp["embed_dim"] and idim:
+                try:
+                    if int(idim) != int(exp["embed_dim"]):
+                        issues.append(
+                            f"индекс: dim {idim}, ожидается {exp['embed_dim']}"
+                        )
+                except (TypeError, ValueError):
+                    pass
+        if state in ("busy", "starting") and not health:
+            checked = False
+        return {
+            "checked": checked,
+            "issues": issues,
+            "expected": exp,
+        }
+
     def collect(self, force_health: bool = False) -> dict:
         ts = time.time()
         hres = self._check_health(force=force_health)
@@ -743,9 +939,11 @@ class Collector:
         total_cpu = sum(total_cpu_vals) if total_cpu_vals else None
 
         log_info = self.log.snapshot()
+        checks = self._config_checks(health_data, index_info, state)
         return {
             "ts": time.time(),
             "state": state,
+            "checks": checks,
             "state_error": hres.get("error"),
             "health_latency_ms": hres.get("latency_ms"),
             "health": health_data,
@@ -789,6 +987,7 @@ class CollectorThread(threading.Thread):
                     "ts": time.time(),
                     "state": "error",
                     "state_error": f"{type(exc).__name__}: {exc}",
+                    "checks": {"checked": False, "issues": [], "expected": expected_models()},
                     "health": None,
                     "health_latency_ms": None,
                     "engine_proc": None,
@@ -1435,6 +1634,16 @@ class MonitorApp:
         self._kv_row(eng, "Реранкер", self.v_rerank)
         self._kv_row(eng, "Процесс", self.v_engine_proc)
 
+        # Config checks card
+        chk = self._card(main, "ПРОВЕРКА КОНФИГУРАЦИИ")
+        self.v_checks = tk.StringVar(value="—")
+        self.checks_lbl = tk.Label(
+            chk, textvariable=self.v_checks, bg=CARD, fg=MUTED,
+            font=self.f_small, anchor="w", justify="left",
+            wraplength=int(400 * self.scale),
+        )
+        self.checks_lbl.pack(fill="x")
+
         # Index card
         ws_name = self.workspace.name or str(self.workspace)
         idx = self._card(main, f"ИНДЕКС · {ws_name}")
@@ -1455,8 +1664,11 @@ class MonitorApp:
         req = self._card(main, "ЗАПРОСЫ · ЖУРНАЛ ДВИЖКА")
         table = tk.Frame(req, bg=CARD)
         table.pack(fill="x")
-        headers = [("", 10, "w"), ("запр.", 6, "e"), ("средн.", 8, "e"),
-                   ("посл.", 8, "e"), ("NPU", 8, "e")]
+        headers = [
+            ("", 8, "w"), ("запр", 4, "e"), ("ср.", 5, "e"),
+            ("p50", 5, "e"), ("p90", 5, "e"), ("p99", 5, "e"),
+            ("посл", 5, "e"), ("NPU", 5, "e"), ("тренд", 11, "w"),
+        ]
         for col, (text, width, anchor) in enumerate(headers):
             tk.Label(table, text=text, bg=CARD, fg=MUTED, font=self.f_small,
                      width=width, anchor=anchor).grid(
@@ -1474,8 +1686,9 @@ class MonitorApp:
             for col, (_, width, anchor) in enumerate(headers[1:], start=1):
                 var = tk.StringVar(value="—")
                 vals.append(var)
+                cell_font = self.f_small if col == len(headers) - 1 else self.f_mono
                 tk.Label(table, textvariable=var, bg=CARD, fg=TEXT,
-                         font=self.f_mono, width=width, anchor=anchor).grid(
+                         font=cell_font, width=width, anchor=anchor).grid(
                     row=row_i, column=col, sticky="ew", padx=(0, 2)
                 )
             self.req_vars[kind] = vals
@@ -1635,6 +1848,26 @@ class MonitorApp:
             self.v_npu.set("—")
             self.v_rerank.set("—")
 
+        # Config checks card
+        chk = snap.get("checks")
+        if not isinstance(chk, dict):
+            chk = {}
+        issues = chk.get("issues") if isinstance(chk.get("issues"), list) else []
+        checked = bool(chk.get("checked"))
+        if issues:
+            self.v_checks.set("\n".join("⚠ " + str(i) for i in issues))
+            self.checks_lbl.config(fg=WARN)
+        elif checked:
+            exp = chk.get("expected") if isinstance(chk.get("expected"), dict) else {}
+            embed_name = exp.get("embed_name") or "—"
+            rr_name = exp.get("rerank_name") or "—"
+            rr_part = f" + {rr_name}" if exp.get("rerank_enabled", True) else " (без реранкера)"
+            self.v_checks.set(f"✓ всё согласовано: {embed_name}{rr_part}")
+            self.checks_lbl.config(fg=ACCENT)
+        else:
+            self.v_checks.set("—")
+            self.checks_lbl.config(fg=MUTED)
+
         if isinstance(proc, dict):
             mem = float(proc.get("mem_mb") or 0.0)
             cpu = proc.get("cpu_pct")
@@ -1672,10 +1905,22 @@ class MonitorApp:
             self.v_idx_size.set(f"БД {fmt_bytes(db_b)} · vectors {fmt_bytes(vec_b)}")
             self.v_idx_model.set(str(idx.get("embed_model") or "—"))
             cache_n = idx.get("rerank_cache")
-            if cache_n is None:
+            cache_enabled = idx.get("rerank_cache_enabled", True)
+            if not cache_enabled:
+                self.v_idx_cache.set("выключен (NPU_RAG_RERANK_CACHE=0)")
+            elif cache_n is None:
                 self.v_idx_cache.set("—")
             else:
-                self.v_idx_cache.set(f"{int(cache_n)} записей")
+                n = int(cache_n)
+                limit = int(idx.get("rerank_cache_max") or 50000)
+                reused = int(idx.get("rerank_cache_reused") or 0)
+                fill = (100.0 * n / limit) if limit else 0.0
+                reuse_pct = (100.0 * reused / n) if n else 0.0
+                parts = [f"{n}/{limit} ({fill:.0f}%)", f"повтор {reuse_pct:.0f}%"]
+                last_hit = idx.get("rerank_cache_last_hit")
+                if last_hit:
+                    parts.append("hit " + fmt_ts(last_hit, with_date=False))
+                self.v_idx_cache.set(" · ".join(parts))
             self.v_idx_updated.set(fmt_ts(idx.get("updated_at")))
         else:
             err = idx.get("error")
@@ -1698,8 +1943,13 @@ class MonitorApp:
             ms_count = int(st.get("ms_count") or 0)
             avg_ms = (float(st.get("total_ms") or 0.0) / ms_count) if ms_count else None
             vals[1].set(fmt_ms(avg_ms))
-            vals[2].set(fmt_ms(st.get("last_ms")))
-            vals[3].set(fmt_ms(st.get("last_npu_ms")))
+            vals[2].set(fmt_ms(st.get("p50_ms")))
+            vals[3].set(fmt_ms(st.get("p90_ms")))
+            vals[4].set(fmt_ms(st.get("p99_ms")))
+            vals[5].set(fmt_ms(st.get("last_ms")))
+            vals[6].set(fmt_ms(st.get("last_npu_ms")))
+            recent = st.get("recent_ms") if isinstance(st.get("recent_ms"), list) else []
+            vals[7].set(sparkline(recent, 11))
 
         lr = log.get("last_request")
         if isinstance(lr, dict):

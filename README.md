@@ -103,6 +103,7 @@ phoenix-mcp/
     tools/bench_mcp_long_chunks.py # пропускная способность бэкфилла на 512-токенных чанках
   tests/                       # unittest: чанкер, индекс/поиск, sidecar/эмбеддинги, rerank, smoke MCP
   tools/opencode_monitor.pyw   # маленькое окно статистики npu-rag с иконкой в трее (stdlib tkinter+ctypes)
+  tools/start_rag.py           # поднять/проверить фоновый npu-encoder (Qwen3 + reranker) для лаунчера
   docs/RESULTS.md              # результаты и замеры с квалификаторами
 ```
 
@@ -237,9 +238,9 @@ python tools\opencode_monitor.pyw --start-hidden
 python tools\opencode_monitor.pyw --once
 ```
 
-Для запуска с рабочего стола без окна консоли используется VBS-лаунчер `NPU-RAG Monitor.vbs` (лежит на рабочем столе): он вызывает `WScript.Shell.Run` с `python.exe ... --start-hidden` и скрытым окном (`0`). Это обходит сломанный на этой машине `pythonw.exe` (падает с `Bad Image / 0xc0000022`).
+Для запуска с рабочего стола без окна консоли используется VBS-лаунчер `NPU-RAG Monitor.vbs` (лежит на рабочем столе): он сначала скрыто запускает `python tools\start_rag.py` (поднимает/проверяет `npu-encoder` с Qwen3-Embedding + Qwen3-Reranker по тем же настройкам/логу, что и MCP-автозапуск), а затем `python tools\opencode_monitor.pyw --start-hidden`. Оба вызова идут через `WScript.Shell.Run` со скрытым окном (`0`), что обходит сломанный на этой машине `pythonw.exe` (падает с `Bad Image / 0xc0000022`). Сам `start_rag.py` — stdlib-only: умеет `--model KEY`, `--no-reranker`, `--timeout SEC`, результат и ошибки пишет в `%LOCALAPPDATA%\npu-rag\launcher.log`.
 
-Флаги: `--workspace DIR` (для какого workspace показывать индекс; по умолчанию корень репозитория), `--interval SEC` (период обновления, по умолчанию 1.0), `--start-hidden`, `--no-tray` (без иконки, закрытие завершает процесс), `--once`. Если движок не запущен, окно показывает `выключен` и не активирует его; статистика запросов читается из хвоста `engine.log` (последние 4 МБ) и помечается как `журнал`, пока не появятся новые строки.
+Флаги монитора: `--workspace DIR` (для какого workspace показывать индекс; по умолчанию корень репозитория), `--interval SEC` (период обновления, по умолчанию 1.0), `--start-hidden`, `--no-tray` (без иконки, закрытие завершает процесс), `--once`. Сам монитор остаётся read-only: если движок не запущен, окно показывает `выключен` и не активирует его; статистика запросов читается из хвоста `engine.log` (последние 4 МБ) и помечается как `журнал`, пока не появятся новые строки.
 
 ### Переменные окружения MCP (читаются при запросах)
 

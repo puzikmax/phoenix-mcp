@@ -179,10 +179,13 @@ def main() -> int:
         st_badk, r_badk = http_post(base + "/search", {
             "sidecar": str(sidecar), "query_input_ids": q_ids, "k": 0})
         assert st_badk == 400 and not r_badk.get("ok"), (st_badk, r_badk)
+        st_badk_hi, r_badk_hi = http_post(base + "/search", {
+            "sidecar": str(sidecar), "query_input_ids": q_ids, "k": 257})
+        assert st_badk_hi == 400 and not r_badk_hi.get("ok"), (st_badk_hi, r_badk_hi)
         st_badq, r_badq = http_post(base + "/search", {
             "sidecar": str(sidecar), "query_input_ids": [], "k": 3})
         assert st_badq == 400 and not r_badq.get("ok"), (st_badq, r_badq)
-        print("error handling: missing=404 wrong_dim=400 truncated=400 empty=200 k=0:400 q=[]:400 OK")
+        print("error handling: missing=404 wrong_dim=400 truncated=400 empty=200 k=0:400 k=257:400 q=[]:400 OK")
 
         # Timing: warmup 3, iters N; /search embeds the query each time.
         for _ in range(3):

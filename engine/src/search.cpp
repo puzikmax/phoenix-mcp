@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <queue>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,7 +28,7 @@ namespace {
 constexpr size_t kHeaderSize = 32;
 constexpr uint32_t kSidecarVersion = 1;
 constexpr char kMagic[8] = {'N', 'P', 'U', 'V', 'E', 'C', '1', '\0'};
-constexpr int kMaxK = 512;
+constexpr int kMaxK = 256;
 
 double now_ms() {
   using namespace std::chrono;
@@ -49,12 +50,6 @@ uint32_t read_u32(const unsigned char* p) {
 
 uint64_t read_u64(const unsigned char* p) {
   uint64_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-int64_t read_i64(const unsigned char* p) {
-  int64_t v = 0;
   std::memcpy(&v, p, sizeof(v));
   return v;
 }
@@ -245,25 +240,34 @@ bool search_sidecar(const SidecarView& view, const float* query, int model_dim, 
   hits.clear();
   if (view.count == 0) return true;
   const size_t kk = std::min<size_t>(static_cast<size_t>(k), view.count);
-  std::vector<Hit> all;
-  all.reserve(view.count);
+  if (kk == 0) return true;
+  auto better = [](const Hit& a, const Hit& b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.id < b.id;
+  };
+  // Keep only the k best hits in a heap; the top is the worst retained hit.
+  std::vector<Hit> storage;
+  storage.reserve(kk);
+  std::priority_queue<Hit, std::vector<Hit>, decltype(better)> best(better, std::move(storage));
   const size_t row_halves = static_cast<size_t>(model_dim);
   for (size_t r = 0; r < view.count; ++r) {
     int64_t id = 0;
     std::memcpy(&id, view.ids + r * 8, 8);
     const uint16_t* row = view.vectors + r * row_halves;
-    all.push_back(Hit{id, dot_fp16(query, row, model_dim)});
+    const Hit h{id, dot_fp16(query, row, model_dim)};
+    if (best.size() < kk) {
+      best.push(h);
+    } else if (better(h, best.top())) {
+      best.pop();
+      best.push(h);
+    }
   }
-  auto better = [](const Hit& a, const Hit& b) {
-    if (a.score != b.score) return a.score > b.score;
-    return a.id < b.id;
-  };
-  if (kk < all.size()) {
-    std::nth_element(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(kk), all.end(), better);
-    all.resize(kk);
+  hits.reserve(kk);
+  while (!best.empty()) {
+    hits.push_back(best.top());
+    best.pop();
   }
-  std::sort(all.begin(), all.end(), better);
-  hits = std::move(all);
+  std::sort(hits.begin(), hits.end(), better);
   return true;
 }
 

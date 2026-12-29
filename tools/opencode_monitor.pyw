@@ -1425,10 +1425,12 @@ class MonitorApp:
         # Engine card
         eng = self._card(main, "ДВИЖОК")
         self.v_model = tk.StringVar(value="—")
+        self.v_rerank_model = tk.StringVar(value="—")
         self.v_npu = tk.StringVar(value="—")
         self.v_rerank = tk.StringVar(value="—")
         self.v_engine_proc = tk.StringVar(value="—")
         self._kv_row(eng, "Модель", self.v_model)
+        self._kv_row(eng, "Модель реранка", self.v_rerank_model)
         self._kv_row(eng, "NPU", self.v_npu)
         self._kv_row(eng, "Реранкер", self.v_rerank)
         self._kv_row(eng, "Процесс", self.v_engine_proc)
@@ -1611,6 +1613,8 @@ class MonitorApp:
             self.v_npu.set(" · ".join(npu_parts) or "—")
 
             rr = health.get("reranker")
+            rr_model = str(rr.get("model") or "—") if isinstance(rr, dict) else "—"
+            self.v_rerank_model.set(rr_model)
             if isinstance(rr, dict) and rr.get("loaded"):
                 shared = (health.get("arch") == "qwen3"
                           and health.get("npu_contexts") == 1)
@@ -1627,6 +1631,7 @@ class MonitorApp:
                 self.v_model.set("ожидание ответа /health…")
             else:
                 self.v_model.set("—")
+            self.v_rerank_model.set("—")
             self.v_npu.set("—")
             self.v_rerank.set("—")
 

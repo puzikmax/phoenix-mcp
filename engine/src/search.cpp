@@ -20,6 +20,7 @@
 #include <cstring>
 #include <queue>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -29,6 +30,9 @@ constexpr size_t kHeaderSize = 32;
 constexpr uint32_t kSidecarVersion = 1;
 constexpr char kMagic[8] = {'N', 'P', 'U', 'V', 'E', 'C', '1', '\0'};
 constexpr int kMaxK = 256;
+constexpr size_t kParallelMinVectors = 4096;
+constexpr size_t kParallelVectorsPerThread = 2048;
+constexpr unsigned kMaxSearchThreads = 8;
 
 double now_ms() {
   using namespace std::chrono;
@@ -189,6 +193,33 @@ struct Hit {
   float score;
 };
 
+struct HitBetter {
+  bool operator()(const Hit& a, const Hit& b) const {
+    if (a.score != b.score) return a.score > b.score;
+    return a.id < b.id;
+  }
+};
+
+using HitHeap = std::priority_queue<Hit, std::vector<Hit>, HitBetter>;
+
+void scan_hit_range(const SidecarView& view, const float* query, int model_dim, size_t begin,
+                    size_t end, size_t kk, HitHeap& best) {
+  const size_t row_halves = static_cast<size_t>(model_dim);
+  const HitBetter better;
+  for (size_t r = begin; r < end; ++r) {
+    int64_t id = 0;
+    std::memcpy(&id, view.ids + r * 8, 8);
+    const uint16_t* row = view.vectors + r * row_halves;
+    const Hit h{id, dot_fp16(query, row, model_dim)};
+    if (best.size() < kk) {
+      best.push(h);
+    } else if (better(h, best.top())) {
+      best.pop();
+      best.push(h);
+    }
+  }
+}
+
 bool validate_and_bind(const MappedFile& mf, int model_dim, SidecarView& view, int& status,
                        std::string& err) {
   if (std::memcmp(mf.data, kMagic, 8) != 0) {
@@ -241,25 +272,58 @@ bool search_sidecar(const SidecarView& view, const float* query, int model_dim, 
   if (view.count == 0) return true;
   const size_t kk = std::min<size_t>(static_cast<size_t>(k), view.count);
   if (kk == 0) return true;
-  auto better = [](const Hit& a, const Hit& b) {
-    if (a.score != b.score) return a.score > b.score;
-    return a.id < b.id;
-  };
+  const HitBetter better;
   // Keep only the k best hits in a heap; the top is the worst retained hit.
   std::vector<Hit> storage;
   storage.reserve(kk);
-  std::priority_queue<Hit, std::vector<Hit>, decltype(better)> best(better, std::move(storage));
-  const size_t row_halves = static_cast<size_t>(model_dim);
-  for (size_t r = 0; r < view.count; ++r) {
-    int64_t id = 0;
-    std::memcpy(&id, view.ids + r * 8, 8);
-    const uint16_t* row = view.vectors + r * row_halves;
-    const Hit h{id, dot_fp16(query, row, model_dim)};
-    if (best.size() < kk) {
-      best.push(h);
-    } else if (better(h, best.top())) {
-      best.pop();
-      best.push(h);
+  HitHeap best(HitBetter{}, std::move(storage));
+  size_t nthreads = 1;
+  if (view.count >= kParallelMinVectors) {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t max_threads =
+        std::min<size_t>(hw == 0 ? 4u : hw, kMaxSearchThreads);
+    nthreads = std::min<size_t>(max_threads, view.count / kParallelVectorsPerThread);
+  }
+  if (nthreads <= 1) {
+    scan_hit_range(view, query, model_dim, 0, view.count, kk, best);
+  } else {
+    const size_t chunk = (view.count + nthreads - 1) / nthreads;
+    const size_t actual_threads = (view.count + chunk - 1) / chunk;
+    std::vector<std::vector<Hit>> partials(actual_threads);
+    std::vector<std::thread> threads;
+    threads.reserve(actual_threads - 1);
+    try {
+      for (size_t t = 1; t < actual_threads; ++t) {
+        const size_t begin = t * chunk;
+        const size_t end = std::min(view.count, begin + chunk);
+        threads.emplace_back([&, t, begin, end]() {
+          HitHeap local;
+          scan_hit_range(view, query, model_dim, begin, end, kk, local);
+          auto& out = partials[t];
+          out.reserve(local.size());
+          while (!local.empty()) {
+            out.push_back(local.top());
+            local.pop();
+          }
+        });
+      }
+    } catch (...) {
+      for (std::thread& th : threads) {
+        if (th.joinable()) th.join();
+      }
+      throw;
+    }
+    scan_hit_range(view, query, model_dim, 0, std::min(view.count, chunk), kk, best);
+    for (std::thread& th : threads) th.join();
+    for (size_t t = 1; t < actual_threads; ++t) {
+      for (const Hit& h : partials[t]) {
+        if (best.size() < kk) {
+          best.push(h);
+        } else if (better(h, best.top())) {
+          best.pop();
+          best.push(h);
+        }
+      }
     }
   }
   hits.reserve(kk);

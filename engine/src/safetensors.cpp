@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include <cstring>
+#include <limits>
 
 namespace st {
 
@@ -128,14 +129,22 @@ bool File::open(const std::string& path, std::string& err) {
     }
     t.dtype = dt->str;
     uint64_t elem = 1;
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
     for (const auto& d : sh->arr) {
-      if (!d.is_number() || d.num < 0) {
+      if (!d.is_number() || d.num < 0 ||
+          d.num > static_cast<double>(std::numeric_limits<int64_t>::max())) {
         err = "tensor '" + kv.first + "' has bad shape";
         close();
         return false;
       }
       t.shape.push_back(static_cast<int64_t>(d.num));
-      elem *= static_cast<uint64_t>(d.num);
+      const uint64_t dim = static_cast<uint64_t>(d.num);
+      if (dim != 0 && elem > kMaxU64 / dim) {
+        err = "tensor '" + kv.first + "' shape element count overflow";
+        close();
+        return false;
+      }
+      elem *= dim;
     }
     uint64_t begin = static_cast<uint64_t>(off->arr[0].num);
     uint64_t end = static_cast<uint64_t>(off->arr[1].num);
@@ -147,11 +156,19 @@ bool File::open(const std::string& path, std::string& err) {
     t.offset = begin;
     t.nbytes = end - begin;
     size_t es = dtype_size(t.dtype);
-    if (es != 0 && elem * es != t.nbytes) {
-      err = "tensor '" + kv.first + "' byte size mismatch (" + std::to_string(t.nbytes) +
-            " vs " + std::to_string(elem * es) + ")";
-      close();
-      return false;
+    if (es != 0) {
+      if (elem > kMaxU64 / static_cast<uint64_t>(es)) {
+        err = "tensor '" + kv.first + "' byte size overflow";
+        close();
+        return false;
+      }
+      const uint64_t expected = elem * static_cast<uint64_t>(es);
+      if (expected != t.nbytes) {
+        err = "tensor '" + kv.first + "' byte size mismatch (" + std::to_string(t.nbytes) +
+              " vs " + std::to_string(expected) + ")";
+        close();
+        return false;
+      }
     }
     by_name_[t.name] = tensors_.size();
     tensors_.push_back(std::move(t));

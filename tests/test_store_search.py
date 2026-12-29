@@ -182,6 +182,23 @@ class LiveReindexTests(WorkspaceFixture):
             out = do_search(self.store, self.indexer, "load model")
         self.assertIn("src/model_loader.py", out)
 
+    def test_git_status_filters_skip_dirs_binaries_and_directory_paths(self) -> None:
+        (self.root / ".git").mkdir()
+        proc = subprocess.CompletedProcess(
+            args=["git"],
+            returncode=0,
+            stdout=(
+                b" M build/generated.py\x00"
+                b"?? node_modules/pkg/index.js\x00"
+                b"?? assets/logo.png\x00"
+                b"?? src/newdir/\x00"
+                b" M src/other.py\x00"
+            ),
+        )
+        with mock.patch("npu_rag_mcp.indexer.subprocess.run", return_value=proc):
+            paths = _git_status_changed(self.root, 0.08)
+        self.assertEqual(paths, ["src/other.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

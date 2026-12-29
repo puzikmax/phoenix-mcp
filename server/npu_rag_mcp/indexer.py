@@ -86,7 +86,7 @@ def _git_status_changed(root: Path, timeout: float) -> list[str] | None:
         if code == b"!!":
             continue
         rel = raw[3:].decode("utf-8", errors="replace").replace("\\", "/")
-        if rel:
+        if rel and _rel_allowed(rel):
             changed.append(rel)
     return changed
 

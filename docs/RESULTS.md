@@ -1181,17 +1181,21 @@ Qwen3-Reranker-0.6B` (общий `hw_context`), MCP-код запускался 
   обновляются синхронно (BM25 сразу видит свежие строки), больший набор будит
   фоновый воркер. Доступ к store сериализован с фоновым сканом через
   `_scan_lock`; после изменений вызывается `on_change` для фонового backfill
-  эмбеддингов. Хук добавлен в `do_search` перед BM25/vector стадиями; есть
-  `NPU_RAG_LIVE_REINDEX` и `NPU_RAG_LIVE_REINDEX_COOLDOWN`/`MAX_FILES`.
+  эмбеддингов. Пути из `git status` дополнительно фильтруются через
+  `_rel_allowed()` (SKIP_DIRS и бинарные расширения) ещё до stat/metadata,
+  пути-директории с завершающим `/` отбрасываются. Хук добавлен в `do_search`
+  перед BM25/vector стадиями; есть `NPU_RAG_LIVE_REINDEX` и
+  `NPU_RAG_LIVE_REINDEX_COOLDOWN`/`MAX_FILES`.
 - `server/npu_rag_mcp/store.py` + `config.py`: дефолт
   `NPU_RAG_RERANK_CACHE_MAX` снижен с 50000 до **10000**; выделен
   `Store.rerank_cache_prune()`, который вызывается и после вставки в
   `rerank_cache_put_many()`, и по завершении фонового скана индексатора
   (ошибка prune не ломает индексацию). Дефолт лимита синхронизирован в
   `tools/opencode_monitor.pyw` и README.
-- **Проверки:** `unittest discover -s tests` — **70/70 OK** (добавлены тесты
-  live-refresh modify/delete, парсинга/timeout `git status`, пробуждения
-  фонового воркера при большом change-set, LRU-prune с bump по попаданию,
-  prune после скана и дефолта 10k); реальный smoke на временном git-репозитории
+- **Проверки:** `unittest discover -s tests` — **71/71 OK** (добавлены тесты
+  live-refresh modify/delete, парсинга/timeout `git status`, фильтрации
+  SKIP_DIRS/бинарников/путей-директорий, пробуждения фонового воркера при
+  большом change-set, LRU-prune с bump по попаданию, prune после скана и
+  дефолта 10k); реальный smoke на временном git-репозитории
   подтвердил синхронное обновление после правки файла; `verify_mcp_hybrid.py` и
   `verify_mcp_rerank.py` — PASS.

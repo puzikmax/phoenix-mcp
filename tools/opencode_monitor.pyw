@@ -25,7 +25,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
 
@@ -663,9 +663,15 @@ class EngineLogMonitor:
 # ---------------------------------------------------------------------------
 
 class IndexMonitor:
-    def __init__(self, workspace: Path, home: Path, refresh_seconds: float = 2.5) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        home: Path,
+        refresh_seconds: float = 2.5,
+        index_dir: Path | None = None,
+    ) -> None:
         self.workspace = workspace
-        self.index_dir = home / "indexes" / workspace_key(workspace)
+        self.index_dir = index_dir or (home / "indexes" / workspace_key(workspace))
         self.db_path = self.index_dir / "index.sqlite"
         self.vec_path = self.index_dir / "vectors.bin"
         self.refresh_seconds = refresh_seconds
@@ -792,11 +798,128 @@ class Collector:
         self.health = HealthChecker(self.url, timeout=0.4)
         self.log = EngineLogMonitor(self.home / "engine.log")
         self.index = IndexMonitor(workspace, self.home)
+        initial_key = workspace_key(workspace)
+        self._selected_key: str = initial_key
+        self._monitors: dict[str, IndexMonitor] = {initial_key: self.index}
+        self._last_discovery = 0.0
+        self._discovery_interval = 5.0
         self._health_result: dict = {"online": False, "timeout": False,
                                      "error": "ещё не проверялось", "data": None}
         self._last_good_health: dict | None = None
         self._next_health_at = 0.0
         self._health_every = max(1.5, interval * 2.0)
+
+    @staticmethod
+    def _read_index_workspace(db_path: Path) -> str | None:
+        try:
+            uri = "file:" + db_path.resolve().as_posix() + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=1.0)
+            try:
+                row = con.execute(
+                    "SELECT value FROM meta WHERE key='workspace'"
+                ).fetchone()
+            finally:
+                con.close()
+            return str(row[0]) if row and row[0] else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _discover_indexes(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now - self._last_discovery < self._discovery_interval:
+            return
+        self._last_discovery = now
+        root = self.home / "indexes"
+        dirs: dict[str, Path] = {}
+        try:
+            for child in root.iterdir():
+                if child.is_dir() and (child / "index.sqlite").exists():
+                    dirs[child.name] = child
+        except OSError:
+            pass
+        for key in list(self._monitors):
+            if key not in dirs and key != self._selected_key:
+                del self._monitors[key]
+        for key, child in dirs.items():
+            if key in self._monitors:
+                continue
+            ws_raw = self._read_index_workspace(child / "index.sqlite")
+            ws_path = Path(ws_raw) if ws_raw else Path(child.name)
+            self._monitors[key] = IndexMonitor(
+                ws_path, self.home, refresh_seconds=5.0, index_dir=child
+            )
+
+    def select_workspace(self, key: str) -> None:
+        if key in self._monitors:
+            self._selected_key = key
+        else:
+            # The key may have appeared in a snapshot just before re-discovery.
+            self._discover_indexes(force=True)
+            if key in self._monitors:
+                self._selected_key = key
+
+    def _build_workspaces(
+        self, infos: dict[str, dict], exp: dict
+    ) -> list[dict]:
+        names: dict[str, str] = {}
+        for key, info in infos.items():
+            ws = str(info.get("workspace") or key)
+            p = Path(ws)
+            names[key] = p.name or ws or key[:8]
+        counts = Counter(names.values())
+        for key, info in infos.items():
+            if counts[names[key]] > 1:
+                p = Path(str(info.get("workspace") or key))
+                if p.parent.name:
+                    names[key] = f"{p.parent.name}/{p.name}"
+        counts = Counter(names.values())
+        for key, info in infos.items():
+            if counts[names[key]] > 1:
+                names[key] = str(info.get("workspace") or key)
+        items: list[dict] = []
+        for key, info in infos.items():
+            chunks = int(info.get("chunks") or 0)
+            files = int(info.get("files") or 0)
+            vectors = info.get("vectors")
+            if vectors is None or chunks <= 0:
+                coverage = None
+            else:
+                coverage = 100.0 * int(vectors) / chunks
+            warn = False
+            if info.get("present"):
+                if info.get("error"):
+                    warn = True
+                if vectors is None and chunks > 0:
+                    warn = True
+                elif vectors is not None and chunks and int(vectors) < chunks:
+                    warn = True
+                model = str(info.get("embed_model") or "")
+                if model and exp["embed_name"] and model != exp["embed_name"]:
+                    warn = True
+                dim = info.get("embed_dim") or info.get("vec_dim")
+                if dim and exp["embed_dim"]:
+                    try:
+                        if int(dim) != int(exp["embed_dim"]):
+                            warn = True
+                    except (TypeError, ValueError):
+                        pass
+            items.append({
+                "key": key,
+                "workspace": str(info.get("workspace") or ""),
+                "name": names[key],
+                "files": files,
+                "chunks": chunks,
+                "vectors": int(vectors) if vectors is not None else None,
+                "coverage": coverage,
+                "embed_model": str(info.get("embed_model") or ""),
+                "embed_dim": info.get("vec_dim") or info.get("embed_dim"),
+                "updated_at": info.get("updated_at"),
+                "present": bool(info.get("present")),
+                "warn": warn,
+                "selected": key == self._selected_key,
+            })
+        items.sort(key=lambda it: (it["name"].casefold(), it["workspace"].casefold()))
+        return items
 
     def _check_health(self, force: bool = False) -> dict:
         now = time.time()
@@ -923,9 +1046,29 @@ class Collector:
         except Exception:
             pass
         try:
-            index_info = self.index.get()
-        except Exception as exc:  # noqa: BLE001
-            index_info = {"present": False, "error": str(exc), "workspace": str(self.workspace)}
+            self._discover_indexes()
+        except Exception:
+            pass
+        exp = expected_models()
+        infos: dict[str, dict] = {}
+        for key, mon in list(self._monitors.items()):
+            mon.refresh_seconds = 2.5 if key == self._selected_key else 5.0
+            try:
+                infos[key] = mon.get()
+            except Exception as exc:  # noqa: BLE001
+                infos[key] = {
+                    "present": False,
+                    "workspace": str(mon.workspace),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+        selected_mon = self._monitors.get(self._selected_key)
+        if selected_mon is None:
+            selected_mon = IndexMonitor(self.workspace, self.home)
+            self._monitors[self._selected_key] = selected_mon
+            infos[self._selected_key] = selected_mon.get()
+        self.index = selected_mon
+        index_info = infos.get(self._selected_key) or selected_mon.get()
+        workspaces = self._build_workspaces(infos, exp)
 
         mcp_procs = [p for p in procs if p.get("role") in ("mcp", "helper")]
         mcp_mem = sum(float(p.get("mem_mb") or 0.0) for p in mcp_procs)
@@ -954,6 +1097,8 @@ class Collector:
             "total_mem_mb": round(engine_mem + mcp_mem, 1),
             "total_cpu_pct": total_cpu,
             "index": index_info,
+            "workspaces": workspaces,
+            "selected_workspace": str(index_info.get("workspace") or self.workspace),
             "log": log_info,
             "url": self.url,
             "workspace": str(self.workspace),
@@ -997,6 +1142,8 @@ class CollectorThread(threading.Thread):
                     "total_mem_mb": 0.0,
                     "total_cpu_pct": None,
                     "index": {"present": False},
+                    "workspaces": [],
+                    "selected_workspace": str(self.collector.workspace),
                     "log": {"stats": {}, "last_request": None, "last_event": None},
                     "url": self.collector.url,
                     "workspace": str(self.collector.workspace),
@@ -1521,6 +1668,8 @@ ACCENT = "#4fd3a5"
 WARN = "#e3b341"
 ERROR = "#f85149"
 BLUE = "#58c4ff"
+ROW_SELECTED = "#22384a"
+ROW_HOVER = "#1d2d3a"
 
 _STATE_STYLE = {
     "online": ("онлайн", ACCENT),
@@ -1563,6 +1712,9 @@ class MonitorApp:
         self._closing = False
         self._last_snap: dict | None = None
         self._last_tip = ""
+        self._ws_rows: dict[str, dict] = {}
+        self._ws_order: list[str] = []
+        self._ws_empty_lbl = None
 
         self.scale = 1.0
         try:
@@ -1621,6 +1773,12 @@ class MonitorApp:
         tk.Label(header, textvariable=self.sub_var, bg=BG, fg=MUTED,
                  font=self.f_small, anchor="w").pack(fill="x", pady=(3, 0))
 
+        # Workspaces card (clickable list)
+        self.ws_title = tk.StringVar(value="WORKSPACE")
+        ws_card = self._card(main, self.ws_title)
+        self.ws_list_frame = tk.Frame(ws_card, bg=CARD)
+        self.ws_list_frame.pack(fill="x")
+
         # Engine card
         eng = self._card(main, "ДВИЖОК")
         self.v_model = tk.StringVar(value="—")
@@ -1646,13 +1804,16 @@ class MonitorApp:
 
         # Index card
         ws_name = self.workspace.name or str(self.workspace)
-        idx = self._card(main, f"ИНДЕКС · {ws_name}")
+        self.idx_title = tk.StringVar(value=f"ИНДЕКС · {ws_name}")
+        idx = self._card(main, self.idx_title)
+        self.v_idx_path = tk.StringVar(value="—")
         self.v_idx_counts = tk.StringVar(value="—")
         self.v_idx_vectors = tk.StringVar(value="—")
         self.v_idx_size = tk.StringVar(value="—")
         self.v_idx_model = tk.StringVar(value="—")
         self.v_idx_cache = tk.StringVar(value="—")
         self.v_idx_updated = tk.StringVar(value="—")
+        self._kv_row(idx, "Путь", self.v_idx_path, self.f_small)
         self._kv_row(idx, "Файлы", self.v_idx_counts)
         self._kv_row(idx, "Векторы", self.v_idx_vectors, self.f_base)
         self._kv_row(idx, "Размер", self.v_idx_size, self.f_base)
@@ -1718,14 +1879,18 @@ class MonitorApp:
             bg=BG, fg=MUTED, font=self.f_small,
         ).pack(side="right")
 
-    def _card(self, parent, title: str):
+    def _card(self, parent, title):
         outer = tk.Frame(parent, bg=CARD, highlightthickness=1,
                          highlightbackground=BORDER)
         outer.pack(fill="x", pady=(0, 8))
         inner = tk.Frame(outer, bg=CARD)
         inner.pack(fill="x", padx=10, pady=8)
-        tk.Label(inner, text=title, bg=CARD, fg=MUTED,
-                 font=self.f_small).pack(anchor="w", pady=(0, 4))
+        if isinstance(title, tk.StringVar):
+            tk.Label(inner, textvariable=title, bg=CARD, fg=MUTED,
+                     font=self.f_small).pack(anchor="w", pady=(0, 4))
+        else:
+            tk.Label(inner, text=title, bg=CARD, fg=MUTED,
+                     font=self.f_small).pack(anchor="w", pady=(0, 4))
         return inner
 
     def _kv_row(self, parent, label: str, var: tk.StringVar,
@@ -1737,6 +1902,128 @@ class MonitorApp:
         tk.Label(row, textvariable=var, bg=CARD, fg=TEXT,
                  font=value_font or self.f_base, anchor="w",
                  justify="left").pack(side="left", fill="x", expand=True)
+
+    # -- workspace list --------------------------------------------------
+
+    def _set_ws_bg(self, row: dict, bg: str) -> None:
+        for key in ("frame", "mark", "text_lbl", "warn_lbl"):
+            try:
+                row[key].configure(bg=bg)
+            except tk.TclError:
+                pass
+
+    def _hover_ws(self, key: str, entering: bool) -> None:
+        row = self._ws_rows.get(key)
+        if row is None:
+            return
+        if row.get("selected"):
+            bg = ROW_SELECTED
+        else:
+            bg = ROW_HOVER if entering else CARD
+        self._set_ws_bg(row, bg)
+
+    def _select_workspace(self, key: str) -> None:
+        row = self._ws_rows.get(key)
+        if row is not None and row.get("selected"):
+            return
+        self.collector.select_workspace(key)
+        try:
+            self.collector_thread.refresh()
+        except Exception:
+            pass
+
+    def _render_workspaces(self, items) -> None:
+        clean: list[dict] = []
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict) and item.get("key"):
+                    clean.append(item)
+        keys = [str(item["key"]) for item in clean]
+        self.ws_title.set(f"WORKSPACE ({len(clean)})" if clean else "WORKSPACE")
+
+        if keys != self._ws_order:
+            for row in self._ws_rows.values():
+                try:
+                    row["frame"].destroy()
+                except tk.TclError:
+                    pass
+            self._ws_rows.clear()
+            self._ws_order = keys
+            if not clean:
+                if self._ws_empty_lbl is None:
+                    self._ws_empty_lbl = tk.Label(
+                        self.ws_list_frame, text="индексы не найдены",
+                        bg=CARD, fg=MUTED, font=self.f_small, anchor="w",
+                    )
+                self._ws_empty_lbl.pack(fill="x")
+            else:
+                if self._ws_empty_lbl is not None:
+                    self._ws_empty_lbl.pack_forget()
+                for key in keys:
+                    frame = tk.Frame(self.ws_list_frame, bg=CARD)
+                    frame.pack(fill="x")
+                    mark = tk.Label(
+                        frame, text=" ", bg=CARD, fg=ACCENT,
+                        font=self.f_bold, width=2, anchor="w",
+                    )
+                    mark.pack(side="left")
+                    text_var = tk.StringVar(value="—")
+                    text_lbl = tk.Label(
+                        frame, textvariable=text_var, bg=CARD, fg=TEXT,
+                        font=self.f_small, anchor="w",
+                    )
+                    text_lbl.pack(side="left", fill="x", expand=True)
+                    warn_var = tk.StringVar(value="")
+                    warn_lbl = tk.Label(
+                        frame, textvariable=warn_var, bg=CARD, fg=WARN,
+                        font=self.f_bold,
+                    )
+                    warn_lbl.pack(side="right")
+                    row = {
+                        "frame": frame, "mark": mark,
+                        "text_var": text_var, "text_lbl": text_lbl,
+                        "warn_var": warn_var, "warn_lbl": warn_lbl,
+                        "selected": False,
+                    }
+                    for widget in (frame, mark, text_lbl, warn_lbl):
+                        widget.configure(cursor="hand2")
+                        widget.bind(
+                            "<Button-1>",
+                            lambda _e, k=key: self._select_workspace(k),
+                        )
+                        widget.bind(
+                            "<Enter>",
+                            lambda _e, k=key: self._hover_ws(k, True),
+                        )
+                        widget.bind(
+                            "<Leave>",
+                            lambda _e, k=key: self._hover_ws(k, False),
+                        )
+                    self._ws_rows[key] = row
+
+        for item in clean:
+            key = str(item["key"])
+            row = self._ws_rows.get(key)
+            if row is None:
+                continue
+            selected = bool(item.get("selected"))
+            row["selected"] = selected
+            name = clip_middle(str(item.get("name") or "?"), 26)
+            if not item.get("present", True):
+                text = f"{name}  индекс не найден"
+            else:
+                files_n = int(item.get("files") or 0)
+                chunks_n = int(item.get("chunks") or 0)
+                cov = item.get("coverage")
+                cov_s = f"{float(cov):.0f}%" if cov is not None else "—"
+                text = f"{name}  {files_n} ф · {chunks_n} ч · {cov_s}"
+            row["text_var"].set(text)
+            row["mark"].config(
+                text="●" if selected else " ",
+                fg=ACCENT if selected else CARD,
+            )
+            row["warn_var"].set("⚠" if item.get("warn") else "")
+            self._set_ws_bg(row, ROW_SELECTED if selected else CARD)
 
     # -- snapshot rendering ----------------------------------------------
 
@@ -1882,10 +2169,22 @@ class MonitorApp:
         else:
             self.v_engine_proc.set("не запущен")
 
+        # Workspaces card
+        self._render_workspaces(snap.get("workspaces"))
+
         # Index card
         idx = snap.get("index")
         if not isinstance(idx, dict):
             idx = {}
+        sel_ws = str(
+            snap.get("selected_workspace")
+            or idx.get("workspace")
+            or snap.get("workspace")
+            or self.workspace
+        )
+        sel_name = Path(sel_ws).name or sel_ws
+        self.idx_title.set(f"ИНДЕКС · {sel_name}")
+        self.v_idx_path.set(clip_middle(sel_ws, 52))
         if idx.get("present"):
             files_n = int(idx.get("files") or 0)
             chunks_n = int(idx.get("chunks") or 0)
@@ -2108,7 +2407,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--workspace",
         default=str(REPO_ROOT),
-        help="рабочая папка, для которой показывать индекс (по умолчанию корень репозитория)",
+        help="стартовый workspace; показываются все найденные индексы, клик переключает",
     )
     parser.add_argument(
         "--interval",

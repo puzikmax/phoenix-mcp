@@ -298,8 +298,8 @@ def gemm_i8_unified(
                             for j in range(4):
                                 zero(outs[j])
                             for _ in range_(0, K_div_k):
-                                elem_in_b = of_b.acquire(1)
                                 ins = of_a.acquire(4)
+                                elem_in_b = of_b.acquire(1)
                                 for j in range(4):
                                     matmul(ins[j], elem_in_b, outs[j])
                                 of_a.release(4)

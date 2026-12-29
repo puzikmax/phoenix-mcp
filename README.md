@@ -13,7 +13,7 @@
   режимов ≈0 мс) и демон `npu-encoder` (`/health`, `/embed`, `/shutdown`): `multilingual-e5-small`
   int8 GEMM на NPU + fp32 хост-часть, сверка с numpy fp32 — cosine ≥ 0.9988, PASS.
 - **Этап 2.3 готов** — `Qwen3-Embedding-0.6B` (28 слоёв, hidden 1024, GQA 16/8, RoPE,
-  last-token pooling) на том же драйвере: единый PDI-кернел `gemm_i8_qwen3.py` (12 режимов,
+  last-token pooling) на том же драйвере: единый PDI-кернел `gemm_i8_unified.py --preset qwen3-embedding-0.6b` (12 режимов,
   тайл 64×64×32, strict exact в `ones`/`full`), авто-детект модели по `config.json`, сверка
   с numpy fp32 — cosine 0.966–0.989 (порог 0.95), batch==single, top-1 4/4, PASS.
 - **Этап 2.4 готов** — гибридный поиск в MCP: `POST /search` в C++ (AVX2+F16C cosine по
@@ -36,10 +36,21 @@
   (−18.3%)**, MCP roundtrip с реранком **1.81 → 1.44 с (−20.6%)**; xclbin 299 → 81 КБ;
   `verify_qwen3.py`, `verify_reranker.py`, `verify_mcp_rerank.py`, `verify_mcp_hybrid.py`,
   `verify_search.py` — PASS, 46 тестов.
+- **Этап 2.7 (MCP-часть) готов** — ускорение rerank-стадии без пересборки C++: SQLite-кэш
+  скоров `logit_diff` по ключу `(model, instruction, max_tokens, bucket, query, doc_hash)`
+  (повторные пары не уходят в движок), батчевый ранний выход реранка при уверенном top-1
+  (`NPU_RAG_RERANK_BATCH`, `NPU_RAG_RERANK_EARLY_*`), мягкое усечение пар 257..288→256
+  токенов для упаковки двух пар в один M=512 (`NPU_RAG_RERANK_BUCKET*`); 54 теста OK.
+- **Этап 2.8 готов** — ревью кернелов: единый параметрический `gemm_i8_unified.py --preset`
+  (qwen3-файл удалён), v2 (RTP + BM=4) для e5-small с per-column геометрией, `ctrl_ty`
+  32→8 int32, без лишних `wait=True`, параллельная сборка 12 режимов (6 потоков, ~5.5–6 с);
+  strict exact 24/24 на пресет, e5 xclbin 227→81 КБ, M=512 слой −13%.
 - **Самодостаточность:** движок собирается и работает без соседнего репозитория `../npu`
   (XRT-заголовки/библиотека/DLL и рантайм `npu_xdna_bridge` вендорены в `engine/third_party/`).
-- Все подэтапы 2.1–2.6 закрыты; дальнейшие идеи (SmoothQuant-подобное сглаживание активаций,
-  длинный контекст >512, NPU-attention) — вне текущего объёма (см. [PLAN.md](PLAN.md)).
+- Все подэтапы 2.1–2.7 (MCP-часть) закрыты; дальнейшие идеи (C++-оптимизация attention
+  после микро-профилирования, double-buffered BO для батчей, SmoothQuant-подобное
+  сглаживание активаций, длинный контекст >512, NPU-attention) — вне текущего объёма
+  (см. [PLAN.md](PLAN.md)).
 
 ## Структура
 
@@ -70,10 +81,10 @@ phoenix-mcp/
     src/search.{h,cpp}         # POST /search: mmap sidecar + AVX2+F16C cosine top-k
     src/main.cpp               # демон npu-encoder: /health /embed /search /rerank /shutdown
     src/http.{h,cpp}, json.*, safetensors.*
-    kernels/gemm_i8_unified.py # единый PDI-кернел: 12 режимов e5-small (MODE=vi*4+shape)
-    kernels/gemm_i8_qwen3.py   # единый PDI-кернел: 12 режимов Qwen3-0.6B (тайл 64x64x32)
+    kernels/gemm_i8_unified.py # единый параметрический PDI-кернел v2: 12 режимов на пресет
+                               # (--preset e5-small | qwen3-embedding-0.6b), BM=1/4, RTP-план
     kernels/gemm_i8_batched.py # standalone-кернел для замеров форм (gemm_bench)
-    kernels/build_kernels.py   # пресеты e5-small / qwen3-embedding-0.6b; unified/standalone
+    kernels/build_kernels.py   # пресеты из gemm_i8_unified.py; unified (параллельно) / standalone
     tools/unified_bench.cpp    # verify всех 12 режимов (ones+full) + замеры + switch cost
     tools/gemm_bench.cpp       # verify (strict, полная матрица) + kernel-only/e2e замеры
     tools/ctx_probe.cpp        # лимит hw_context и цена смены контекста
@@ -91,6 +102,7 @@ phoenix-mcp/
     tools/verify_mcp_rerank.py # сквозная проверка MCP+reranker: shared ctx, RRF→rerank, fallback, замеры
     tools/bench_mcp_long_chunks.py # пропускная способность бэкфилла на 512-токенных чанках
   tests/                       # unittest: чанкер, индекс/поиск, sidecar/эмбеддинги, rerank, smoke MCP
+  tools/opencode_monitor.pyw   # маленькое окно статистики npu-rag с иконкой в трее (stdlib tkinter+ctypes)
   docs/RESULTS.md              # результаты и замеры с квалификаторами
 ```
 
@@ -210,6 +222,25 @@ Invoke-RestMethod -Method Post http://127.0.0.1:17653/shutdown
 
 Важно: у самого демона модель по умолчанию — **e5-small**, а MCP при автозапуске всегда передаёт явные `--model-dir` (из `NPU_RAG_EMBED_MODEL`, по умолчанию Qwen3-Embedding-0.6B), `--kernels-dir`, `--host`, `--port`, а также `--reranker-dir` (если реранкер включён и каталог есть) или `--no-reranker`. Автозапуск работает без окна консоли; stdout/stderr демона пишутся в `%LOCALAPPDATA%\npu-rag\engine.log` (или `NPU_RAG_HOME\engine.log`). Запуск вручную через `Start-Process` открывает окно консоли — это нормально; останавливать демон нужно через `POST /shutdown` (закрытие окна во время запроса прерывает его). При ручном запуске на порту 17653 не держите параллельно другой `npu-encoder`: занятый порт даёт `FAILED to listen`. `/health` при e5-small: `weight_bos=48, weight_bytes=21233664`; при Qwen3-Embedding: `dim=1024, layers=28, weight_bos=112, weight_bytes=440401920`; с реранкером добавляется блок `reranker` и `npu_contexts=1` (Qwen3) или `2` (e5).
 
+### Монитор статистики в трее
+
+Маленькое окно только со статистикой npu-rag (движок, модель/реранкер, индекс и покрытие векторов, запросы из `engine.log`, память/CPU процессов npu-rag). Только стандартная библиотека: `tkinter` + `ctypes` (`Shell_NotifyIconW`); сервер и движок не меняются. Монитор **read-only**: он не запускает движок, не вызывает NPU и не делает поисковых запросов — только читает `GET /health`, `engine.log`, `index.sqlite`/`vectors.bin` и сведения о процессах.
+
+```powershell
+# запуск из терминала (окно; закрытие/сворачивание — в трей, ПКМ по иконке — открыть/обновить/выход)
+python tools\opencode_monitor.pyw
+
+# сразу свёрнутым в трей
+python tools\opencode_monitor.pyw --start-hidden
+
+# разовый снимок статистики в JSON (для отладки, без окна и трея)
+python tools\opencode_monitor.pyw --once
+```
+
+Для запуска с рабочего стола без окна консоли используется VBS-лаунчер `NPU-RAG Monitor.vbs` (лежит на рабочем столе): он вызывает `WScript.Shell.Run` с `python.exe ... --start-hidden` и скрытым окном (`0`). Это обходит сломанный на этой машине `pythonw.exe` (падает с `Bad Image / 0xc0000022`).
+
+Флаги: `--workspace DIR` (для какого workspace показывать индекс; по умолчанию корень репозитория), `--interval SEC` (период обновления, по умолчанию 1.0), `--start-hidden`, `--no-tray` (без иконки, закрытие завершает процесс), `--once`. Если движок не запущен, окно показывает `выключен` и не активирует его; статистика запросов читается из хвоста `engine.log` (последние 4 МБ) и помечается как `журнал`, пока не появятся новые строки.
+
 ### Переменные окружения MCP (читаются при запросах)
 
 | Переменная | По умолчанию | Смысл |
@@ -239,6 +270,14 @@ Invoke-RestMethod -Method Post http://127.0.0.1:17653/shutdown
 | `NPU_RAG_RERANK_MAX_TOKENS` | `512` (64..512) | бюджет токенов пары (39 префикс + тело + 9 суффикс); `256` — быстрый режим |
 | `NPU_RAG_RERANK_TIMEOUT` | `120` | таймаут `/rerank`, с |
 | `NPU_RAG_RERANK_INSTRUCTION` | инструкция из карточки модели | инструкция в шаблоне пары |
+| `NPU_RAG_RERANK_CACHE` | `1` | `0` — выключить SQLite-кэш скоров реранкера |
+| `NPU_RAG_RERANK_CACHE_MAX` | `50000` (100..1000000) | лимит записей кэша (LRU по `last_used_at`) |
+| `NPU_RAG_RERANK_BATCH` | `8` (0..50) | кандидатов в одном `/rerank`-запросе; `0` — один запрос на весь пул |
+| `NPU_RAG_RERANK_EARLY_EXIT` | `1` | `0` — выключить ранний выход после уверенного top-1 |
+| `NPU_RAG_RERANK_EARLY_MIN_SCORE` | `0.80` | минимальный score top-1 для раннего выхода |
+| `NPU_RAG_RERANK_EARLY_MARGIN` | `0.30` | минимальный отрыв top-1 от top-2 (по sigmoid-score) |
+| `NPU_RAG_RERANK_BUCKET` | `1` | усечение пар 257..288→256 для упаковки 2×M=256 в M=512 (при `MAX_TOKENS=512`) |
+| `NPU_RAG_RERANK_BUCKET_SLACK` | `32` (0..128) | насколько токенов выше 256 допускается усечение тела документа |
 
 ### Переменные окружения демона/движка
 
@@ -278,7 +317,11 @@ Invoke-RestMethod -Method Post http://127.0.0.1:17653/shutdown
   `RERANKER_SPECS` раздельны. Токенный бюджет пары: `NPU_RAG_RERANK_MAX_TOKENS=512` по
   умолчанию (префикс 39 + тело ≤464 + суффикс 9, полный контекст модели); `256` — быстрый
   режим (~2.2× меньше M=512-групп: 20×256 ≈ 2.5 с против 20×512 ≈ 5.3 с) ценой усечения
-  длинных документов.
+  длинных документов. С этапа 2.7 (MCP-сторона): скоры пар кэшируются в `index.sqlite`
+  (`rerank_cache`, ключ включает query, текст документа, модель, инструкцию, бюджет и
+  bucket-настройки), реранж идёт батчами с ранним выходом при уверенном top-1, а пары
+  длиной 257..288 токенов мягко усекаются по телу документа до 256, чтобы две пары
+  упаковались в один M=512-проход (суффикс ассистента/голова скоринга не трогаются).
 - Токенизация и префиксы — на стороне Python (`fastflow` + `tokenizers`): e5 —
   `query: `/`passage: `; Qwen3 — query-инструкция из
   `config_sentence_transformers.json` (`"Instruct: Given a web search query, retrieve relevant

@@ -100,8 +100,29 @@ class ChunkTextTests(unittest.TestCase):
         )
         chunks = chunk_text(text, "python", max_lines=40, overlap=5)
         self.assertTrue(any(c.symbol == "compute_budget" for c in chunks))
-        # The first chunk has no definition before its start, so it picks the first symbol inside.
-        self.assertEqual(chunks[0].symbol, "ModelLoader")
+        # The first chunk has no definition before its start, so it lists the
+        # top-level symbols that start inside it.
+        self.assertEqual(chunks[0].symbol, "ModelLoader | compute_budget")
+
+    def test_chunk_symbol_lists_multiple_top_level_symbols(self) -> None:
+        text = "\n".join(
+            [
+                "import os",
+                "",
+                "def foo():",
+                "    return 1",
+                "",
+                "def bar():",
+                "    return 2",
+                "",
+                "class Baz:",
+                "    def method(self):",
+                "        return 3",
+            ]
+        )
+        chunks = chunk_text(text, "python", max_lines=40, overlap=5)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0].symbol, "foo | bar | Baz")
 
     def test_markdown_heading_symbol(self) -> None:
         text = "# Title\nintro\n\n## Section A\ntext\n"
@@ -176,6 +197,79 @@ class ChunkTextTests(unittest.TestCase):
         lines += ["    }", "};"]
         chunks = chunk_text("\n".join(lines), "cpp", max_lines=30, overlap=5)
         self.assertTrue(any(c.symbol == "Loader::load" for c in chunks))
+
+    def test_cpp_calls_and_initializers_are_not_symbols(self) -> None:
+        lines = [
+            "class Loader {",
+            "public:",
+            "    void run() {",
+            "        auto x = foo(a, b);",
+            "        const auto ptr = std::make_shared<Foo>(",
+            "            arg1,",
+            "            arg2",
+            "        );",
+            "        std::cout << foo(a);",
+            "        x = bar(",
+            "            a",
+            "        );",
+            "        obj->run();",
+            "        this->run();",
+            "        foo.bar();",
+        ]
+        lines += [f"        int v{i} = {i};" for i in range(50)]
+        lines += ["        return compute_value();", "    }", "};"]
+        chunks = chunk_text("\n".join(lines), "cpp", max_lines=25, overlap=5)
+        self.assertEqual(chunks[0].symbol, "Loader")
+        for c in chunks[1:]:
+            self.assertEqual(c.symbol, "Loader::run")
+
+    def test_cpp_multiline_call_keeps_enclosing_symbol(self) -> None:
+        lines = [
+            "void run() {",
+            "    auto res = compute_value(",
+            "        first_arg,",
+            "        second_arg",
+            "    );",
+        ]
+        lines += [f"    int v{i} = {i};" for i in range(40)]
+        lines += ["}"]
+        chunks = chunk_text("\n".join(lines), "cpp", max_lines=20, overlap=5)
+        self.assertTrue(any(c.symbol == "run" for c in chunks))
+        self.assertTrue(all("compute_value" not in c.symbol for c in chunks))
+
+    def test_cpp_operator_overloads_are_symbols(self) -> None:
+        lines = ["class Foo {", "public:"]
+        for op in ("operator==", "operator=", "operator<<"):
+            lines.append(f"    bool {op}(const Foo& other) const {{")
+            lines += [f"        int v{i} = {i};" for i in range(10)]
+            lines.append("    }")
+        lines.append("};")
+        chunks = chunk_text(
+            "\n".join(lines), "cpp", max_lines=20, overlap=5, min_lines=5
+        )
+        symbols = [c.symbol for c in chunks]
+        for op in ("Foo::operator==", "Foo::operator=", "Foo::operator<<"):
+            self.assertTrue(any(op in s for s in symbols), (op, symbols))
+
+    def test_js_calls_and_initializers_are_not_symbols(self) -> None:
+        lines = [
+            "export class Loader {",
+            "  async load(path) {",
+            "    x = fetch(path);",
+            "    x = await fetch(",
+            "      path,",
+            "    );",
+            "    this.load(path);",
+            "    foo.bar(path);",
+            "    obj?.run(path);",
+        ]
+        lines += [f"    const v{i} = compute({i});" for i in range(40)]
+        lines += ["  }", "}"]
+        chunks = chunk_text("\n".join(lines), "javascript", max_lines=20, overlap=5)
+        # Local const initializers are not mistaken for methods of Loader.load.
+        self.assertTrue(all("fetch" not in c.symbol for c in chunks))
+        self.assertTrue(all("bar" not in c.symbol for c in chunks))
+        self.assertTrue(any(c.symbol == "Loader.load" for c in chunks))
 
     def test_rust_impl_chain_ignores_local_let_bindings(self) -> None:
         lines = [

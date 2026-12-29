@@ -361,7 +361,9 @@ python tools\opencode_monitor.pyw --once
   закрытии блока (`}` / `end`);
 - заголовок чанка — полная иерархия символов: `Class.method` (Python/Java/JS/...),
   `ns::Class::Method` (C/C++/Rust/...), для Markdown — цепочка заголовков через ` > `
-  (`Title > Section`); для середины длинной функции цепочка сохраняется;
+  (`Title > Section`); для середины длинной функции цепочка сохраняется, а для
+  нескольких коротких символов в одном чанке перечисляются до 3 верхнеуровневых
+  через ` | ` (например, `foo | bar`);
 - индексация: `git ls-files --cached --others --exclude-standard` (если есть `.git`), иначе обход;
   игнорируются `third_party`, `node_modules`, `build`, `target`, `bin`, `out`, `.venv`, бинарники,
   lock-файлы и файлы > 1 МБ;

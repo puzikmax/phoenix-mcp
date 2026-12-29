@@ -27,11 +27,19 @@ _LINE_SYMBOL_RE = re.compile(
     re.UNICODE,
 )
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-_C_FUNC_LIKE_RE = re.compile(r"^[A-Za-z_~][\w:<>,\s\*&~]*\s+[A-Za-z_~][\w:~]*\s*\([^;]*$")
+_OPERATOR_NAME = (
+    r"operator\s*(?:\(\)|\[\]|->\*?|<<=?|>>=?|<=>|==|!=|<=|>=|"
+    r"[+\-*/%^&|~!<>=,])"
+)
+_FUNC_NAME = rf"(?:(?:{_IDENT}::)*(?:{_OPERATOR_NAME}|~?{_IDENT}))"
+_C_FUNC_LIKE_RE = re.compile(
+    rf"^[A-Za-z_~][\w:<>,\s\*&~]*\s+{_FUNC_NAME}\s*\([^;]*$"
+)
 _NOT_FUNC_RE = re.compile(
     r"^\s*(?:if|for|while|switch|catch|return|else|do|case|sizeof|typeof|delete|new|"
     r"throw|assert|using|typedef|await|yield)\b"
 )
+_OPERATOR_NAME_RE = re.compile(rf"\b{_OPERATOR_NAME}")
 
 _FUNCTION_KINDS = frozenset(
     {"def", "function", "func", "fn", "procedure", "sub"}
@@ -125,6 +133,8 @@ _HASH_COMMENT_LANGS = frozenset(
     }
 )
 _MAX_SYMBOL_CHARS = 240
+_MAX_CHUNK_SYMBOLS = 3
+_CHUNK_SYMBOL_SEP = " | "
 
 
 @dataclass(frozen=True)
@@ -221,6 +231,20 @@ def _function_name(rest: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _js_decl_name(rest: str) -> str | None:
+    m = re.match(rf"\s*({_IDENT})\s*(?::[^=]+)?=\s*(.*)", rest)
+    if not m:
+        return None
+    name, rhs = m.group(1), m.group(2).lstrip()
+    if rhs.startswith(("async ", "function", "class", "(")):
+        return name
+    if re.match(rf"(?:async\s*)?{_IDENT}\s*=>", rhs):
+        return name
+    if re.match(r"<[^>]*>\s*\(", rhs):
+        return name
+    return None
+
+
 def _type_name(kind: str, rest: str) -> str | None:
     body = rest.lstrip()
     if kind == "enum":
@@ -233,6 +257,32 @@ def _type_name(kind: str, rest: str) -> str | None:
     return m.group(0) if m else None
 
 
+def _mask_angle_groups(text: str) -> str:
+    """Masks C++/Rust/TS template arguments so their contents are not parsed."""
+    out: list[str] = []
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        # Shifts (`<<`, `>>`) are operators, not template delimiters.
+        if ch in "<>" and i + 1 < n and text[i + 1] == ch:
+            if depth == 0:
+                out.append(ch * 2)
+            i += 2
+            continue
+        if ch == "<":
+            depth += 1
+            out.append(" ")
+        elif ch == ">" and depth > 0:
+            depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _c_like_symbol(line: str, lang: str) -> _SymbolDef | None:
     if lang not in _C_LIKE_LANGS:
         return None
@@ -241,12 +291,19 @@ def _c_like_symbol(line: str, lang: str) -> _SymbolDef | None:
         return None
     if stripped.endswith(";") or _NOT_FUNC_RE.match(stripped):
         return None
+    before = stripped.split("(", 1)[0]
+    # Reject calls/initializers/member access that happen to look like
+    # `<type> <name>(`: `auto x = foo(`, `std::cout << foo(`, `x->run(`.
+    # Operator overload names (`operator=`, `operator->`, `operator<<`) are
+    # legitimate definitions and are masked before the check.
+    checked = _mask_angle_groups(_OPERATOR_NAME_RE.sub(" ", before))
+    if any(tok in checked for tok in ("=", ".", "->", "<<")):
+        return None
     if not _C_FUNC_LIKE_RE.match(stripped):
         return None
-    before = stripped.split("(", 1)[0]
-    m = re.search(rf"((?:{_IDENT}::)*~?{_IDENT})\s*$", before)
+    m = re.search(rf"({_FUNC_NAME})\s*$", before)
     if m:
-        return _SymbolDef(m.group(1))
+        return _SymbolDef("".join(m.group(1).split()))
     return _SymbolDef(_compact_line(stripped))
 
 
@@ -267,11 +324,13 @@ def _symbol_def(line: str, lang: str) -> _SymbolDef | None:
         elif kind == "macro_rules!":
             name = _function_name(rest)
         elif kind in ("const", "let", "var"):
-            # `let`/`var`/`const` are useful JS/TS declarations; in other
-            # languages these words are often local bindings, not symbols.
+            # In JS/TS only function/class-like initializers are symbols;
+            # plain local bindings and calls must not pollute the chain.
             if lang not in ("javascript", "typescript"):
                 return None
-            name = _function_name(rest)
+            name = _js_decl_name(rest)
+            if not name:
+                return None
         if name:
             return _SymbolDef(name[:120])
         return _SymbolDef(_compact_line(line))
@@ -380,6 +439,12 @@ def _delimiter_delta(clean: str, chars: str) -> int:
     return opens - closes
 
 
+def _paren_delta(clean: str) -> int:
+    opens = sum(1 for ch in clean if ch in "([")
+    closes = sum(1 for ch in clean if ch in ")]")
+    return opens - closes
+
+
 def _annotate_symbols(lines: list[str], lang: str) -> tuple[list[str], list[bool]]:
     """Computes full symbol hierarchy for every line and marks symbol starts."""
     n = len(lines)
@@ -403,13 +468,18 @@ def _annotate_symbols(lines: list[str], lang: str) -> tuple[list[str], list[bool
     if lang in _BRACE_LANGS:
         stack: list[list[object]] = []  # [decl_depth, name, has_body]
         depth = 0
+        paren_depth = 0
         triple: str | None = None
         block_comment = False
         for i, line in enumerate(lines):
             clean, triple, block_comment = _strip_code(
                 line, lang, triple, block_comment
             )
-            sdef = _symbol_def(line, lang) if clean.strip() else None
+            sdef = (
+                _symbol_def(line, lang)
+                if clean.strip() and paren_depth <= 0
+                else None
+            )
             while stack:
                 base = int(stack[-1][0])
                 has_body = bool(stack[-1][2])
@@ -431,6 +501,7 @@ def _annotate_symbols(lines: list[str], lang: str) -> tuple[list[str], list[bool
                 ]
             delta = _delimiter_delta(clean, "{}")
             depth = max(0, depth + delta)
+            paren_depth = max(0, paren_depth + _paren_delta(clean))
             if stack and not stack[-1][2]:
                 base = int(stack[-1][0])
                 if depth > base or ("{" in clean and depth == base):
@@ -472,6 +543,45 @@ def _annotate_symbols(lines: list[str], lang: str) -> tuple[list[str], list[bool
 
 def _is_block_end_line(line: str) -> bool:
     return line.strip() in ("}", "};", "})", "});", "end", "end;")
+
+
+def _is_child_symbol(child: str, parent: str, lang: str) -> bool:
+    if lang == "markdown":
+        return child.startswith(parent + " > ")
+    return child.startswith(parent + _chain_sep(lang))
+
+
+def _chunk_symbol_text(
+    line_symbols: list[str],
+    line_is_symbol: list[bool],
+    start: int,
+    end: int,
+    lang: str,
+) -> str:
+    """Builds a compact `start_chain | new symbol | ...` header for a chunk."""
+    top_level: list[str] = []
+    for i in range(start, end):
+        if not line_is_symbol[i]:
+            continue
+        sym = line_symbols[i]
+        if not sym:
+            continue
+        if any(_is_child_symbol(sym, parent, lang) for parent in top_level):
+            continue
+        top_level.append(sym)
+
+    parts: list[str] = []
+    candidates = ([line_symbols[start]] if line_symbols[start] else []) + top_level
+    for raw in candidates:
+        part = raw[:_MAX_SYMBOL_CHARS]
+        if not part or part in parts:
+            continue
+        if len(parts) >= _MAX_CHUNK_SYMBOLS:
+            break
+        if parts and len(_CHUNK_SYMBOL_SEP.join(parts + [part])) > _MAX_SYMBOL_CHARS:
+            break
+        parts.append(part)
+    return _CHUNK_SYMBOL_SEP.join(parts)
 
 
 def chunk_text(
@@ -517,13 +627,9 @@ def chunk_text(
             end = n
         content = "\n".join(lines[start:end])
         if content.strip():
-            symbol = line_symbols[start]
-            if not symbol:
-                # No definition before the chunk start: use the first symbol inside it.
-                for i in range(start, end):
-                    if line_is_symbol[i] and line_symbols[i]:
-                        symbol = line_symbols[i]
-                        break
+            symbol = _chunk_symbol_text(
+                line_symbols, line_is_symbol, start, end, lang
+            )
             chunks.append(
                 Chunk(start_line=start + 1, end_line=end, symbol=symbol, content=content)
             )

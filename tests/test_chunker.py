@@ -99,14 +99,121 @@ class ChunkTextTests(unittest.TestCase):
             + [f"# trailing comment {i}" for i in range(100)]
         )
         chunks = chunk_text(text, "python", max_lines=40, overlap=5)
-        self.assertTrue(any("def compute_budget" in c.symbol for c in chunks))
+        self.assertTrue(any(c.symbol == "compute_budget" for c in chunks))
         # The first chunk has no definition before its start, so it picks the first symbol inside.
-        self.assertIn("class ModelLoader", chunks[0].symbol)
+        self.assertEqual(chunks[0].symbol, "ModelLoader")
 
     def test_markdown_heading_symbol(self) -> None:
         text = "# Title\nintro\n\n## Section A\ntext\n"
         chunks = chunk_text(text, "markdown")
         self.assertEqual(chunks[0].symbol, "Title")
+
+    def test_python_long_method_keeps_full_symbol_chain(self) -> None:
+        body = ["class Service:", "    def handle(self, x):"]
+        for i in range(120):
+            body.append(f"        v{i} = x + {i}")
+            if i % 15 == 14:
+                body.append("")
+        chunks = chunk_text("\n".join(body), "python", max_lines=30, overlap=5)
+        self.assertGreater(len(chunks), 3)
+        self.assertEqual(chunks[0].symbol, "Service")
+        for c in chunks[1:]:
+            self.assertEqual(c.symbol, "Service.handle")
+
+    def test_python_multiline_signature_and_nested_function_chain(self) -> None:
+        lines = [
+            "class Outer:",
+            "    class Inner:",
+            "        def method(",
+            "            self,",
+            "            value,",
+            "        ):",
+            "            def helper():",
+        ]
+        lines += [f"                v{i} = value + {i}" for i in range(70)]
+        chunks = chunk_text("\n".join(lines), "python", max_lines=30, overlap=5)
+        self.assertTrue(any(c.symbol == "Outer.Inner.method.helper" for c in chunks))
+
+    def test_python_docstring_does_not_break_symbol_chain(self) -> None:
+        lines = [
+            "class Service:",
+            '    """Class docs with ( an unmatched paren."""',
+            "    def first(self):",
+            '        """',
+            "        Docstring mentions foo(",
+            '        """',
+        ]
+        lines += [f"        v{i} = {i}" for i in range(40)]
+        lines += ["", "    def second(self):"]
+        lines += [f"        w{i} = {i}" for i in range(40)]
+        chunks = chunk_text("\n".join(lines), "python", max_lines=25, overlap=5)
+        self.assertTrue(any(c.symbol == "Service.first" for c in chunks))
+        self.assertTrue(any(c.symbol == "Service.second" for c in chunks))
+        self.assertTrue(all("first.second" not in c.symbol for c in chunks))
+
+    def test_cpp_namespace_class_method_chain(self) -> None:
+        lines = [
+            "namespace ns {",
+            "class Loader {",
+            "public:",
+            "    int load(int x) {",
+        ]
+        lines += [f"        int v{i} = x + {i};" for i in range(70)]
+        lines += ["        return 0;", "    }", "};", "}"]
+        chunks = chunk_text("\n".join(lines), "cpp", max_lines=30, overlap=5)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(any(c.symbol == "ns::Loader::load" for c in chunks))
+
+    def test_cpp_allman_braces_keep_method_chain(self) -> None:
+        lines = [
+            "class Loader",
+            "{",
+            "public:",
+            "    void load()",
+            "    {",
+        ]
+        lines += [f"        int v{i} = {i};" for i in range(60)]
+        lines += ["    }", "};"]
+        chunks = chunk_text("\n".join(lines), "cpp", max_lines=30, overlap=5)
+        self.assertTrue(any(c.symbol == "Loader::load" for c in chunks))
+
+    def test_rust_impl_chain_ignores_local_let_bindings(self) -> None:
+        lines = [
+            "impl<'a, T: Copy> Loader<'a, T> {",
+            "    pub fn run(&self) -> i32 {",
+        ]
+        lines += [f"        let v{i} = {i};" for i in range(60)]
+        lines += ["        v0", "    }", "}"]
+        chunks = chunk_text("\n".join(lines), "rust", max_lines=30, overlap=5)
+        self.assertTrue(any(c.symbol == "Loader::run" for c in chunks))
+        self.assertTrue(all("let " not in c.symbol for c in chunks))
+
+    def test_markdown_nested_heading_chain(self) -> None:
+        lines = ["# Title"]
+        lines += [f"intro line {i}" for i in range(60)]
+        lines += ["## Section A"]
+        lines += [f"section line {i}" for i in range(40)]
+        chunks = chunk_text("\n".join(lines), "markdown", max_lines=30, overlap=5)
+        self.assertTrue(any(c.symbol == "Title > Section A" for c in chunks))
+
+    def test_closing_block_boundary_ends_chunk(self) -> None:
+        lines = [
+            "void a() {",
+            "    int x = 1;",
+            "    int y = 2;",
+            "    int z = 3;",
+            "}",
+            "// c1",
+            "// c2",
+            "// c3",
+            "// c4",
+            "void b() {",
+            "}",
+        ]
+        chunks = chunk_text(
+            "\n".join(lines), "cpp", max_lines=6, overlap=1, min_lines=2
+        )
+        self.assertEqual(chunks[0].end_line, 5)
 
     def test_tiny_tail_merged(self) -> None:
         lines = [f"l{i}" for i in range(1, 86)]  # 80 + 5 tail

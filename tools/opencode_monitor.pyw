@@ -1804,7 +1804,7 @@ class MonitorApp:
 
         self._build_ui()
         root.update_idletasks()
-        min_width = int(round(440 * self.scale))
+        min_width = int(round(630 * self.scale))
         width = max(min_width, root.winfo_reqwidth())
         height = root.winfo_reqheight()
         root.geometry(f"{width}x{height}")
@@ -1880,7 +1880,7 @@ class MonitorApp:
         self.checks_lbl = tk.Label(
             chk, textvariable=self.v_checks, bg=CARD, fg=MUTED,
             font=self.f_small, anchor="w", justify="left",
-            wraplength=int(400 * self.scale),
+            wraplength=int(500 * self.scale),
         )
         self.checks_lbl.pack(fill="x")
 
@@ -1908,9 +1908,9 @@ class MonitorApp:
         table = tk.Frame(req, bg=CARD)
         table.pack(fill="x")
         headers = [
-            ("", 8, "w"), ("запр", 4, "e"), ("ср.", 5, "e"),
-            ("p50", 5, "e"), ("p90", 5, "e"), ("p99", 5, "e"),
-            ("посл", 5, "e"), ("NPU", 5, "e"), ("тренд", 11, "w"),
+            ("", 8, "w"), ("запр", 6, "e"), ("ср.", 8, "e"),
+            ("p50", 8, "e"), ("p90", 8, "e"), ("p99", 8, "e"),
+            ("посл", 8, "e"), ("NPU", 8, "e"), ("тренд", 13, "w"),
         ]
         for col, (text, width, anchor) in enumerate(headers):
             tk.Label(table, text=text, bg=CARD, fg=MUTED, font=self.f_small,
@@ -2319,7 +2319,7 @@ class MonitorApp:
         )
         sel_name = Path(sel_ws).name or sel_ws
         self.idx_title.set(f"ИНДЕКС · {sel_name}")
-        self.v_idx_path.set(clip_middle(sel_ws, 52))
+        self.v_idx_path.set(clip_middle(sel_ws, 68))
         if idx.get("present"):
             files_n = int(idx.get("files") or 0)
             chunks_n = int(idx.get("chunks") or 0)
@@ -2360,7 +2360,7 @@ class MonitorApp:
             err = idx.get("error")
             self.v_idx_counts.set("индекс не найден")
             self.v_idx_vectors.set("—")
-            self.v_idx_size.set(clip_middle(str(err), 44) if err else "—")
+            self.v_idx_size.set(clip_middle(str(err), 68) if err else "—")
             self.v_idx_model.set("—")
             self.v_idx_cache.set("—")
             self.v_idx_updated.set("—")
@@ -2397,7 +2397,7 @@ class MonitorApp:
             at = lr.get("at")
             when = fmt_ts(at, with_date=False) if at else "журнал"
             text = f"посл.: {kind}{cnt} → {status} · {ms_s}{npu_s} · {when}"
-            self.last_req_var.set(clip_middle(text, 78))
+            self.last_req_var.set(clip_middle(text, 104))
         else:
             self.last_req_var.set("последний запрос: —")
 
@@ -2406,7 +2406,7 @@ class MonitorApp:
             at = le.get("at")
             when = fmt_ts(at, with_date=False) if at else "журнал"
             ev_text = f"событие: {le.get('text') or '—'} · {when}"
-            self.last_ev_var.set(clip_middle(ev_text, 86))
+            self.last_ev_var.set(clip_middle(ev_text, 110))
             self.last_ev_lbl.config(fg=ERROR if le.get("error") else MUTED)
         else:
             self.last_ev_var.set("событие: —")

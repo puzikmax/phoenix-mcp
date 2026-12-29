@@ -1,7 +1,7 @@
 // unified_bench: verify + benchmark all 12 modes of the single-PDI unified
-// int8 GEMM kernel (e5-small: engine/kernels/gemm_i8_unified.py, Qwen3:
-// engine/kernels/gemm_i8_qwen3.py) on ONE hw_context through the engine-local
-// NpuUnifiedCtx driver.
+// int8 GEMM kernel (parametric engine/kernels/gemm_i8_unified.py, --preset
+// e5-small for e5, qwen3-embedding-0.6b for Qwen3) on ONE hw_context through
+// the engine-local NpuUnifiedCtx driver.
 //
 // Usage:
 //   unified_bench [--preset e5|qwen3] [--kernels-dir DIR] [--mode N]

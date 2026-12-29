@@ -55,7 +55,7 @@ constexpr int kFfnDim = 3072;     // Qwen3-0.6B FFN (validated in load_config)
 constexpr int kRerankTrueTokenId = 9693;   // "yes"
 constexpr int kRerankFalseTokenId = 2152;  // "no"
 
-// Unified kernel mode table (must match engine/kernels/gemm_i8_qwen3.py):
+// Unified kernel mode table (must match engine/kernels/gemm_i8_unified.py --preset qwen3-embedding-0.6b):
 // MODE = variant_index * 4 + shape_index.
 constexpr int mode_index(int vi, int shape) { return vi * kNumShapes + shape; }
 

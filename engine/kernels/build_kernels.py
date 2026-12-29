@@ -19,6 +19,9 @@ Kinds:
       here by byte-diff count.
   standalone (shape benchmarks via gemm_bench):
       gemm_i8_<M>x<K>x<N>_64x64x<32|64>.{xclbin,bin} for each of the 12 shapes.
+
+Preset shapes/tags and M_VARIANTS come from gemm_i8_unified.py (single source
+of truth); the 12 unified modes are compiled in parallel (MAX_BUILD_WORKERS).
 """
 
 from __future__ import annotations
@@ -29,35 +32,27 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 OUT_DIR = HERE.parent / "build" / "kernels"
 KERNEL = HERE / "gemm_i8_batched.py"
+UNIFIED_KERNEL = HERE / "gemm_i8_unified.py"
 
-M_VARIANTS = (64, 256, 512)
+# Single source of truth: shapes, tags and M variants live in the kernel file.
+import gemm_i8_unified as unified_kernel  # noqa: E402
 
-UNIFIED_PRESETS: dict[str, dict] = {
-    "e5-small": {
-        "kernel": "gemm_i8_unified.py",
-        "tag": "gemm_i8_e5u",
-        "tmp": "_e5u_tmp",
-        "tile": (64, 64, 32),
-        "shapes": ((384, 1152), (384, 384), (384, 1536), (1536, 384)),
-    },
-    "qwen3-embedding-0.6b": {
-        "kernel": "gemm_i8_qwen3.py",
-        "tag": "gemm_i8_q3u",
-        "tmp": "_q3u_tmp",
-        "tile": (64, 64, 32),
-        "shapes": ((1024, 4096), (2048, 1024), (1024, 6144), (3072, 1024)),
-    },
-}
+M_VARIANTS = unified_kernel.M_VARIANTS
+TILE = (unified_kernel.m, unified_kernel.k, unified_kernel.n)
+UNIFIED_PRESETS: dict[str, dict] = unified_kernel.PRESETS
+
+MAX_BUILD_WORKERS = 6
 
 # Standalone shapes (M, K, N, m, k, n) for gemm_bench.
 PRESETS: dict[str, list[tuple[int, int, int, int, int, int]]] = {
     name: [
-        (M, K, N, *cfg["tile"])
+        (M, K, N, *TILE)
         for (K, N) in cfg["shapes"]
         for M in M_VARIANTS
     ]
@@ -97,13 +92,58 @@ def compile_one(shape: tuple[int, int, int, int, int, int], out_dir: Path, force
     print(f"[ok] {name}  xclbin={xclbin.stat().st_size} B  insts={insts.stat().st_size} B  ({dt:.1f}s)")
 
 
+def _compile_unified_mode(
+    preset: str,
+    mode: int,
+    shape: tuple[int, int, int],
+    tmp_root: Path,
+    force: bool,
+    env: dict[str, str],
+) -> dict:
+    """Compile one unified MODE into its tmp dir (thread-safe, own cwd)."""
+    M, K, N = shape
+    mdir = tmp_root / f"m{mode:02d}"
+    mdir.mkdir(parents=True, exist_ok=True)
+    mx = mdir / "kernel.xclbin"
+    mi = mdir / "kernel.bin"
+    out = {
+        "mode": mode,
+        "shape": (M, K, N),
+        "xclbin": mx,
+        "insts": mi,
+        "cached": False,
+        "dt": 0.0,
+        "rc": None,
+        "log": "",
+    }
+    if not force and mx.exists() and mi.exists():
+        out["cached"] = True
+        return out
+    cmd = [
+        sys.executable,
+        str(UNIFIED_KERNEL),
+        "--preset", preset,
+        "-MODE", str(mode),
+        "--dev", "npu",
+        f"--xclbin-path={mx}",
+        f"--insts-path={mi}",
+    ]
+    t0 = time.time()
+    # cwd=mdir isolates any intermediate files aiecc writes to the working dir.
+    proc = subprocess.run(cmd, cwd=str(mdir), env=env, capture_output=True, text=True)
+    out["dt"] = time.time() - t0
+    out["rc"] = proc.returncode
+    if proc.returncode != 0 or not mx.exists() or not mi.exists():
+        out["log"] = (proc.stdout[-4000:] + "\n" + proc.stderr[-4000:]).strip()
+    return out
+
+
 def compile_unified(preset: str, out_dir: Path, force: bool) -> None:
     cfg = UNIFIED_PRESETS[preset]
-    m, k, n = cfg["tile"]
+    m, k, n = TILE
     tag = cfg["tag"]
-    shapes = list(cfg["shapes"])
-    modes = [(M, K, N) for M in M_VARIANTS for (K, N) in shapes]
-    kernel = HERE / cfg["kernel"]
+    modes = unified_kernel.mode_table(preset)
+    kernel = UNIFIED_KERNEL
     xcl = out_dir / f"{tag}_{m}x{k}x{n}.xclbin"
     inst_files = [out_dir / f"{tag}_m{i:02d}.bin" for i in range(len(modes))]
     if not force and xcl.exists() and all(p.exists() for p in inst_files):
@@ -111,36 +151,59 @@ def compile_unified(preset: str, out_dir: Path, force: bool) -> None:
         return
 
     tmp_root = out_dir / cfg["tmp"]
-    xclbins: list[Path] = []
-    built_insts: list[Path] = []
     env = os.environ.copy()
     env["NPU_RUNTIME"] = "xrt"
+
+    t0 = time.time()
+    workers = min(MAX_BUILD_WORKERS, len(modes))
+    results: dict[int, dict] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = {
+            ex.submit(_compile_unified_mode, preset, mode, shape, tmp_root, force, env): mode
+            for mode, shape in enumerate(modes)
+        }
+        for fut in as_completed(futures):
+            mode = futures[fut]
+            try:
+                results[mode] = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                results[mode] = {
+                    "mode": mode,
+                    "shape": modes[mode],
+                    "xclbin": tmp_root / f"m{mode:02d}" / "kernel.xclbin",
+                    "insts": tmp_root / f"m{mode:02d}" / "kernel.bin",
+                    "cached": False,
+                    "dt": 0.0,
+                    "rc": -1,
+                    "log": f"worker exception: {exc!r}",
+                }
+
+    xclbins: list[Path] = []
+    built_insts: list[Path] = []
+    failures: list[dict] = []
     for mode, (M, K, N) in enumerate(modes):
-        mdir = tmp_root / f"m{mode:02d}"
-        mdir.mkdir(parents=True, exist_ok=True)
-        mx = mdir / "kernel.xclbin"
-        mi = mdir / "kernel.bin"
-        if force or not mx.exists() or not mi.exists():
-            cmd = [
-                sys.executable,
-                str(kernel),
-                "-MODE", str(mode),
-                "--dev", "npu",
-                f"--xclbin-path={mx}",
-                f"--insts-path={mi}",
-            ]
-            t0 = time.time()
-            proc = subprocess.run(cmd, cwd=str(HERE), env=env, capture_output=True, text=True)
-            dt = time.time() - t0
-            if proc.returncode != 0 or not mx.exists() or not mi.exists():
-                sys.stderr.write(proc.stdout[-4000:] + "\n" + proc.stderr[-4000:] + "\n")
-                raise SystemExit(f"[FAIL] unified mode {mode} ({M},{K},{N}) rc={proc.returncode}")
-            print(f"[mode {mode:2d}] M={M:3d} K={K:4d} N={N:4d}  "
-                  f"xclbin={mx.stat().st_size} B insts={mi.stat().st_size} B ({dt:.1f}s)")
+        r = results[mode]
+        if r["rc"] == 0:
+            mx, mi = r["xclbin"], r["insts"]
+            if r["cached"]:
+                print(f"[mode {mode:2d}] M={M:3d} K={K:4d} N={N:4d}  (cached)")
+            else:
+                print(f"[mode {mode:2d}] M={M:3d} K={K:4d} N={N:4d}  "
+                      f"xclbin={mx.stat().st_size} B insts={mi.stat().st_size} B ({r['dt']:.1f}s)")
+            xclbins.append(mx)
+            built_insts.append(mi)
         else:
-            print(f"[mode {mode:2d}] M={M:3d} K={K:4d} N={N:4d}  (cached)")
-        xclbins.append(mx)
-        built_insts.append(mi)
+            print(f"[mode {mode:2d}] M={M:3d} K={K:4d} N={N:4d}  FAIL rc={r['rc']}")
+            failures.append(r)
+    if failures:
+        for r in failures:
+            sys.stderr.write(f"--- mode {r['mode']} ({r['shape']}) ---\n{r['log']}\n")
+        raise SystemExit(
+            f"[FAIL] unified {preset}: {len(failures)} mode(s) failed: "
+            + ", ".join(str(r["mode"]) for r in failures)
+        )
+    print(f"[ok] compiled {len(modes)} unified modes for {preset} in {time.time() - t0:.1f}s "
+          f"(max {workers} workers)")
 
     # All MODE compiles must carry the same worker PDI: the xclbins may differ
     # only in metadata bytes (UUID/UniqueID/TimeStamp/section digests).

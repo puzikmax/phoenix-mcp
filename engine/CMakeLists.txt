@@ -94,8 +94,8 @@ copy_xrt_runtime(unified_bench)
 # npu-encoder daemon (Phase 2.2/2.3): e5-small and Qwen3-Embedding-0.6B forward
 # on NPU + HTTP API (model auto-detected from config.json model_type).
 # Uses engine-local single-hw_context XRT driver (src/npu_ctx.cpp): the unified
-# kernels (gemm_i8_unified.py / gemm_i8_qwen3.py) host 12 instruction streams
-# on one PDI.
+# parametric kernel (gemm_i8_unified.py --preset e5-small|qwen3-embedding-0.6b)
+# hosts 12 instruction streams on one PDI.
 add_executable(npu_encoder
     src/main.cpp
     src/embed.cpp

@@ -1118,3 +1118,18 @@ Qwen3-Reranker-0.6B` (общий `hw_context`), MCP-код запускался 
 - **Проверка:** `verify_search.py` PASS (`order_match=True`,
   `max_score_diff=0.0000005`, `search` ~1.05 мс на 2000×1024), границы
   `k=256`/`k=257` и tie-ordering проверены отдельно; `unittest` — 54/54 OK.
+
+## Этап 2.12 — AVX2-декодирование BF16 и защита safetensors от переполнения
+
+- `engine/src/qwen3.cpp`: добавлен `bf16_row_to_f32` (`_mm256_cvtepu16_epi32` +
+  `_mm256_slli_epi32(..., 16)`), используется при embedding-lookup в
+  `GroupRunner::init`, в `read_f32_vec`, при чтении yes/no-строк реранкера и при
+  загрузке BF16-весов. Маппинг `st` (`model.safetensors`) остаётся открытым
+  намеренно: он нужен для zero-copy чтения таблицы эмбеддингов, страницы
+  подкачиваются лениво, а линейные веса после загрузки в NPU освобождаются.
+- `engine/src/safetensors.cpp`: при разборе `shape` проверяется переполнение
+  произведения размерностей и `elem * elem_size` (`UINT64_MAX`), а также верхняя
+  граница размерности `int64_t`; битый заголовок отклоняется до сравнения
+  `nbytes` (проверено синтетическим заголовком `[2^32, 2^32]`).
+- `verify_qwen3.py` и `verify_reranker.py` — PASS (метрики без изменений),
+  `unittest discover -s tests` — 54/54 OK.

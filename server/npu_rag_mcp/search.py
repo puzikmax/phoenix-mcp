@@ -214,6 +214,29 @@ def _format_hybrid(
         out.extend("   " + line for line in snip.splitlines())
 
 
+def _merge_timings(total: dict[str, Any], part: Any) -> None:
+    if not isinstance(part, dict):
+        return
+    for key, val in part.items():
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            continue
+        total[key] = float(total.get(key, 0.0)) + num
+
+
+def _early_exit_confident(scores: list[float]) -> bool:
+    """Stop reranking once the current top-1 is clearly ahead of the runner-up."""
+    if len(scores) < 2:
+        return False
+    ordered = sorted(scores, reverse=True)
+    top = ordered[0]
+    return (
+        top >= config.rerank_early_min_score()
+        and top - ordered[1] >= config.rerank_early_margin()
+    )
+
+
 def _rerank_candidates(
     embedder: Any,
     query: str,
@@ -235,24 +258,48 @@ def _rerank_candidates(
     if not callable(fn):
         info["error"] = "reranker unavailable"
         return candidates[:k], info
-    docs = [chunk_rerank_text(r) for r in candidates]
-    try:
-        rr = fn(query, docs)
-    except Exception as exc:  # noqa: BLE001
-        info["error"] = f"{type(exc).__name__}: {exc}"
-        return candidates[:k], info
-    if not isinstance(rr, dict) or not rr.get("ok"):
-        err = rr.get("error") if isinstance(rr, dict) else None
-        info["error"] = str(err or "reranker unavailable")
-        return candidates[:k], info
-    try:
-        scores = [float(x) for x in (rr.get("scores") or [])]
-    except (TypeError, ValueError):
-        scores = []
-    if len(scores) != len(candidates) or not all(math.isfinite(s) for s in scores):
-        info["error"] = "malformed rerank scores"
-        return candidates[:k], info
-    order = sorted(range(len(candidates)), key=lambda i: (-scores[i], i))
+
+    batch_size = config.rerank_batch_size()
+    if batch_size <= 0 or batch_size >= len(candidates):
+        batch_size = len(candidates)
+    scores: list[float] = []
+    timings: dict[str, Any] = {}
+    model_name = config.reranker_model_name()
+    early_stopped = False
+    batch_start = 0
+    while batch_start < len(candidates):
+        batch = candidates[batch_start : batch_start + batch_size]
+        docs = [chunk_rerank_text(r) for r in batch]
+        try:
+            rr = fn(query, docs)
+        except Exception as exc:  # noqa: BLE001
+            info["error"] = f"{type(exc).__name__}: {exc}"
+            return candidates[:k], info
+        if not isinstance(rr, dict) or not rr.get("ok"):
+            err = rr.get("error") if isinstance(rr, dict) else None
+            info["error"] = str(err or "reranker unavailable")
+            return candidates[:k], info
+        try:
+            part = [float(x) for x in (rr.get("scores") or [])]
+        except (TypeError, ValueError):
+            part = []
+        if len(part) != len(batch) or not all(math.isfinite(s) for s in part):
+            info["error"] = "malformed rerank scores"
+            return candidates[:k], info
+        scores.extend(part)
+        _merge_timings(timings, rr.get("timings"))
+        model_name = str(rr.get("model") or model_name)
+        batch_start += len(batch)
+        if (
+            config.rerank_early_exit()
+            and batch_start < len(candidates)
+            and len(scores) >= k
+            and _early_exit_confident(scores)
+        ):
+            early_stopped = True
+            break
+
+    order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
     for rank, i in enumerate(order, 1):
         candidates[i]["rerank_score"] = scores[i]
         candidates[i]["rerank_rank"] = rank
@@ -261,10 +308,12 @@ def _rerank_candidates(
     info.update(
         {
             "applied": True,
-            "model": rr.get("model") or config.reranker_model_name(),
-            "count": len(candidates),
+            "model": model_name,
+            "count": len(scores),
+            "pool": len(candidates),
             "top": len(chosen),
-            "timings": rr.get("timings") or {},
+            "early_exit": early_stopped,
+            "timings": timings,
         }
     )
     return chosen, info
@@ -285,9 +334,19 @@ def _rerank_suffix(info: dict[str, Any] | None) -> str:
                 detail.append(f"npu {float(timings['engine_npu_ms']):.0f}ms")
             if "engine_host_ms" in timings:
                 detail.append(f"host {float(timings['engine_host_ms']):.0f}ms")
+            hits = int(timings.get("cache_hits") or 0)
+            misses = int(timings.get("cache_misses") or 0)
+            if hits > 0:
+                detail.append(f"cache {hits}/{hits + misses}")
         except (TypeError, ValueError):
             detail = []
-        suffix = f"rerank {info.get('model') or config.reranker_model_name()} {info.get('count')}→{info.get('top')}"
+        count = info.get("count")
+        pool = info.get("pool")
+        if info.get("early_exit") and pool and count is not None and int(pool) > int(count):
+            label = f"{count}/{pool}→{info.get('top')} (early)"
+        else:
+            label = f"{count}→{info.get('top')}"
+        suffix = f"rerank {info.get('model') or config.reranker_model_name()} {label}"
         if detail:
             suffix += " [" + ", ".join(detail) + "]"
         return suffix

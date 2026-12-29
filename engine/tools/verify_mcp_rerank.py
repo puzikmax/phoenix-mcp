@@ -171,23 +171,23 @@ def make_fixture(ws: Path) -> None:
 def parse_rerank_fields(header: str) -> dict:
     out: dict = {"header": header}
     m = re.search(
-        r"rerank (\S+) (\d+)→(\d+) \[tok ([0-9.]+)ms, engine ([0-9.]+)ms, "
-        r"npu ([0-9.]+)ms(?:, host ([0-9.]+)ms)?\]",
+        r"rerank (\S+) (\d+)(?:/(\d+))?→(\d+) (?:\(early\) )?\[tok ([0-9.]+)ms, "
+        r"engine ([0-9.]+)ms, npu ([0-9.]+)ms(?:, host ([0-9.]+)ms)?\]",
         header,
     )
     if m:
         out.update(
             {
                 "rerank_model": m.group(1),
-                "rerank_pool": int(m.group(2)),
-                "rerank_kept": int(m.group(3)),
-                "rerank_tok_ms": float(m.group(4)),
-                "rerank_engine_ms": float(m.group(5)),
-                "rerank_npu_ms": float(m.group(6)),
+                "rerank_pool": int(m.group(3) or m.group(2)),
+                "rerank_kept": int(m.group(4)),
+                "rerank_tok_ms": float(m.group(5)),
+                "rerank_engine_ms": float(m.group(6)),
+                "rerank_npu_ms": float(m.group(7)),
             }
         )
-        if m.group(7) is not None:
-            out["rerank_host_ms"] = float(m.group(7))
+        if m.group(8) is not None:
+            out["rerank_host_ms"] = float(m.group(8))
     m = re.search(
         r"vectors (\d+)/(\d+) (\S+) · \[tok ([0-9.]+)ms, engine ([0-9.]+)ms, "
         r"embed ([0-9.]+)ms, cosine ([0-9.]+)ms\]",

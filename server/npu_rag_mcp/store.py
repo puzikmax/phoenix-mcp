@@ -42,6 +42,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     body,
     tokenize='unicode61 remove_diacritics 2'
 );
+CREATE TABLE IF NOT EXISTS rerank_cache (
+    key TEXT PRIMARY KEY,
+    score REAL NOT NULL,
+    logit_diff REAL NOT NULL,
+    created_at REAL NOT NULL,
+    last_used_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rerank_cache_used ON rerank_cache(last_used_at);
 """
 
 # bm25() column weights, in chunks_fts column order: path, symbol, body.
@@ -242,6 +250,62 @@ class Store:
                 }
             )
         return out
+
+    # -- rerank score cache ----------------------------------------------
+
+    def rerank_cache_get(self, keys: Iterable[str]) -> dict[str, tuple[float, float]]:
+        """Returns {key: (score, logit_diff)} for cached pairs and bumps LRU."""
+        wanted = list(dict.fromkeys(str(k) for k in keys))
+        if not wanted:
+            return {}
+        out: dict[str, tuple[float, float]] = {}
+        with self._lock:
+            for start in range(0, len(wanted), 400):
+                batch = wanted[start : start + 400]
+                marks = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"SELECT key, score, logit_diff FROM rerank_cache WHERE key IN ({marks})",
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    out[str(r["key"])] = (float(r["score"]), float(r["logit_diff"]))
+            if out:
+                now = time.time()
+                with self._conn:
+                    self._conn.executemany(
+                        "UPDATE rerank_cache SET last_used_at=? WHERE key=?",
+                        [(now, k) for k in out],
+                    )
+        return out
+
+    def rerank_cache_put_many(self, entries: Iterable[tuple[str, float, float]]) -> None:
+        """Stores (key, score, logit_diff) pairs and prunes oldest above the cap."""
+        items = [(str(k), float(s), float(d), time.time()) for k, s, d in entries]
+        if not items:
+            return
+        with self._lock:
+            with self._conn:
+                self._conn.executemany(
+                    "INSERT INTO rerank_cache(key, score, logit_diff, created_at, last_used_at) "
+                    "VALUES(?, ?, ?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET score=excluded.score, "
+                    "logit_diff=excluded.logit_diff, last_used_at=excluded.last_used_at",
+                    [(k, s, d, now, now) for k, s, d, now in items],
+                )
+            max_entries = config.rerank_cache_max_entries()
+            count = int(self._conn.execute("SELECT COUNT(*) FROM rerank_cache").fetchone()[0])
+            if count > max_entries:
+                with self._conn:
+                    self._conn.execute(
+                        "DELETE FROM rerank_cache WHERE key IN ("
+                        "SELECT key FROM rerank_cache ORDER BY last_used_at ASC, key ASC LIMIT ?)",
+                        (count - max_entries,),
+                    )
+
+    def rerank_cache_count(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM rerank_cache").fetchone()
+        return int(row[0]) if row else 0
 
     def close(self) -> None:
         with self._lock:

@@ -205,6 +205,12 @@ class RAGServer:
                 f"rerank: enabled · model={rr.get('model')} · top={rr.get('top')} · "
                 f"max_tokens={rr.get('max_tokens')} · dir={rr.get('dir')} ({dir_state})"
             )
+            lines.append(
+                f"rerank_opts: cache={'on' if rr.get('cache_enabled') else 'off'} "
+                f"({rr.get('cache_entries', 0)} entries) · batch={rr.get('batch')} · "
+                f"early_exit={'on' if rr.get('early_exit') else 'off'} · "
+                f"bucket={'on' if rr.get('bucket') else 'off'} (slack={rr.get('bucket_slack')})"
+            )
             rr_health = health.get("reranker") if isinstance(health, dict) else None
             if isinstance(rr_health, dict) and rr_health.get("loaded"):
                 shared = health.get("arch") == "qwen3" and health.get("npu_contexts") == 1

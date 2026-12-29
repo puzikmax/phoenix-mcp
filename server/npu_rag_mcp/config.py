@@ -360,6 +360,60 @@ def rerank_instruction() -> str:
     return raw if raw else RERANK_DEFAULT_INSTRUCTION
 
 
+def rerank_cache_enabled() -> bool:
+    """Persistent per-pair score cache in index.sqlite (query+doc+model keyed)."""
+    return _env_bool("NPU_RAG_RERANK_CACHE", True)
+
+
+def rerank_cache_max_entries() -> int:
+    try:
+        v = int(os.environ.get("NPU_RAG_RERANK_CACHE_MAX", "50000"))
+    except ValueError:
+        v = 50000
+    return max(100, min(1_000_000, v))
+
+
+def rerank_batch_size() -> int:
+    """Candidates per /rerank request; 0 keeps the old all-pairs request."""
+    try:
+        v = int(os.environ.get("NPU_RAG_RERANK_BATCH", "8"))
+    except ValueError:
+        v = 8
+    return max(0, min(50, v))
+
+
+def rerank_early_exit() -> bool:
+    return _env_bool("NPU_RAG_RERANK_EARLY_EXIT", True)
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def rerank_early_min_score() -> float:
+    return max(0.0, min(1.0, _env_float("NPU_RAG_RERANK_EARLY_MIN_SCORE", 0.80)))
+
+
+def rerank_early_margin() -> float:
+    return max(0.0, min(1.0, _env_float("NPU_RAG_RERANK_EARLY_MARGIN", 0.30)))
+
+
+def rerank_bucket_pack() -> bool:
+    """Trim pairs just over 256 tokens so two of them share one M=512 pass."""
+    return _env_bool("NPU_RAG_RERANK_BUCKET", True)
+
+
+def rerank_bucket_slack() -> int:
+    try:
+        v = int(os.environ.get("NPU_RAG_RERANK_BUCKET_SLACK", "32"))
+    except ValueError:
+        v = 32
+    return max(0, min(128, v))
+
+
 # Reranker model registry (separate from embedding MODEL_SPECS so it can never
 # be selected as the embedding model).
 RERANKER_SPECS = {

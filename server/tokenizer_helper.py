@@ -13,10 +13,11 @@ Protocol (UTF-8, one JSON object per line):
   -> {"cmd": "encode", "texts": ["..."], "prefix": "query: "}
   <- {"ok": true, "ids": [[...], ...], "lengths": [n, ...]}
   -> {"cmd": "encode_rerank", "model_dir": "...", "max_tokens": 512,
-      "instruction": "...", "query": "...", "documents": ["...", ...]}
+      "instruction": "...", "query": "...", "documents": ["...", ...],
+      "bucket_tokens": 256, "bucket_slack": 32}
   <- {"ok": true, "ids": [[...], ...], "lengths": [n, ...],
       "prefix_tokens": 39, "suffix_tokens": 9, "body_max_tokens": 464,
-      "max_tokens": 512}
+      "max_tokens": 512, "bucket_trimmed": 0}
   -> {"cmd": "shutdown"}
   <- {"ok": true, "stopping": true}
 Errors: {"ok": false, "error": "..."} (the helper stays alive).
@@ -98,13 +99,12 @@ class Helper:
         return {"ok": True, "ids": ids, "lengths": [len(s) for s in ids]}
 
     def _rerank_tokenizer(self, model_dir: str) -> tuple[object, list[int], list[int]]:
-        from tokenizers import Tokenizer
-
         if not model_dir:
             raise ValueError("'model_dir' is required")
         cached = self._rerank_models.get(model_dir)
         if cached is not None:
             return cached
+        from tokenizers import Tokenizer
         tok_file = Path(model_dir) / "tokenizer.json"
         if not tok_file.is_file():
             raise FileNotFoundError(f"tokenizer.json not found in {model_dir}")
@@ -122,6 +122,8 @@ class Helper:
         instruction: str | None,
         query: str,
         documents: list[str],
+        bucket_tokens: int = 0,
+        bucket_slack: int = 0,
     ) -> dict:
         if not isinstance(query, str):
             raise ValueError("'query' must be a string")
@@ -134,6 +136,8 @@ class Helper:
         max_tokens = int(max_tokens)
         if not (1 <= max_tokens <= 32768):
             raise ValueError("'max_tokens' out of range")
+        bucket_tokens = max(0, int(bucket_tokens or 0))
+        bucket_slack = max(0, int(bucket_slack or 0))
         tok, prefix_ids, suffix_ids = self._rerank_tokenizer(model_dir)
         overhead = len(prefix_ids) + len(suffix_ids)
         body_max = max_tokens - overhead
@@ -150,20 +154,43 @@ class Helper:
             "max_tokens": max_tokens,
         }
         if not documents:
-            return {**meta, "ids": [], "lengths": []}
-        bodies = [
-            f"<Instruct>: {instruction}\n<Query>: {query}\n<Document>: {doc}"
-            for doc in documents
-        ]
+            return {**meta, "ids": [], "lengths": [], "bucket_trimmed": 0}
+        body_prefix = f"<Instruct>: {instruction}\n<Query>: {query}\n<Document>: "
+        bodies = [body_prefix + doc for doc in documents]
         encs = tok.encode_batch(bodies)
+        target_body = bucket_tokens - overhead if bucket_tokens > 0 else 0
+        prefix_len: int | None = None
+        trimmed = 0
         ids: list[list[int]] = []
         for enc in encs:
             body_ids = [int(i) for i in enc.ids][:body_max]
+            total = overhead + len(body_ids)
+            if (
+                bucket_tokens > 0
+                and bucket_slack >= 0
+                and bucket_tokens < total <= bucket_tokens + bucket_slack
+                and target_body >= 1
+                and target_body < len(body_ids)
+            ):
+                if prefix_len is None:
+                    prefix_len = len(tok.encode_batch([body_prefix])[0].ids)
+                # Keep the fixed instruction/query prefix and at least a short
+                # document tail; otherwise fall back to the full pair.
+                if target_body - prefix_len >= 8:
+                    body_ids = body_ids[:target_body]
+                    trimmed += 1
             seq = prefix_ids + body_ids + suffix_ids
             if not seq:
                 raise ValueError("tokenizer produced an empty sequence")
             ids.append(seq)
-        return {**meta, "ids": ids, "lengths": [len(s) for s in ids]}
+        return {
+            **meta,
+            "ids": ids,
+            "lengths": [len(s) for s in ids],
+            "bucket_trimmed": trimmed,
+            "bucket_tokens": bucket_tokens,
+            "bucket_slack": bucket_slack,
+        }
 
 
 def main() -> int:
@@ -194,6 +221,8 @@ def main() -> int:
                     req.get("instruction"),
                     req.get("query", ""),
                     req.get("documents", []),
+                    int(req.get("bucket_tokens", 0)),
+                    int(req.get("bucket_slack", 0)),
                 )
             elif cmd == "shutdown":
                 resp = {"ok": True, "stopping": True}

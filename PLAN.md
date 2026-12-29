@@ -38,6 +38,12 @@
 > zero-copy C). Итог: `/rerank` 20×512 total 6.52→5.33 с (−18.3%, NPU −10.2%, host −33.8%),
 > MCP roundtrip с реранком 1.81→1.44 с (−20.6%); `verify_qwen3.py`, `verify_reranker.py`,
 > `verify_mcp_rerank.py`, `verify_mcp_hybrid.py`, `verify_search.py` — PASS, 46 тестов.
+> Этап 2.7 (MCP-часть) реализован: SQLite-кэш скоров реранкера (`rerank_cache`, ключ =
+> модель/инструкция/max_tokens/bucket/query/хэш текста документа, LRU-лимит записей),
+> батчевый ранний выход реранка (`NPU_RAG_RERANK_BATCH=8`, пороги уверенности top-1),
+> мягкое усечение пар 257..288→256 токенов в `tokenizer_helper` (2 пары в один M=512,
+> суффикс и query сохраняются). 54 теста OK; C++-часть (attention microkernel после
+> профилирования, double-buffered BO для батчей) и SmoothQuant оставлены следующими ветками.
 
 ## Зафиксированные решения
 
@@ -231,7 +237,7 @@ phoenix-mcp/
    - CPU-доля: attention при чанке 256 токенов ~15 GFLOP на чанк (для e5-small ~1.2 GFLOP); замеры в `docs/RESULTS.md`.
 3. **Qwen3-Reranker-0.6B** — тот же движок (реализован, этап 2.5):
    - скор по yes/no-логитам последней позиции (`yes=9693`, `no=2152`, `sigmoid(yes−no)`), шаблон пары «instruction/query/document» (prefix 39 + body ≤ `max_tokens−48` + suffix 9) на стороне Python;
-   - реранк топ-20 кандидатов → топ-8 (`NPU_RAG_RERANK_TOP=20`, `NPU_RAG_RERANK_MAX_TOKENS=512`; 256 — быстрый режим); общий `hw_context` с Qwen3-Embedding-0.6B (`npu_contexts=1`);
+   - реранк топ-20 кандидатов → топ-8 (`NPU_RAG_RERANK_TOP=20`, `NPU_RAG_RERANK_MAX_TOKENS=512`; 256 — быстрый режим); общий `hw_context` с Qwen3-Embedding-0.6B (`npu_contexts=1`); с 2.7 — кэш скоров в SQLite, батчевый ранний выход и bucket-упаковка 257..288→256;
    - реранкер не выбирается как модель эмбеддингов (`RERANKER_SPECS` отдельно, движок отвергает CrossEncoder-каталог как `--model-dir`).
 
 ### Интеграция с MCP (этапы 2.4–2.5 — сделано)
@@ -274,4 +280,5 @@ phoenix-mcp/
 4. Этап 2.3: Qwen3-Embedding-0.6B — **сделан** (кернел + движок + верификация/замеры).
 5. Этап 2.4: интеграция эмбеддингов в MCP (гибридный поиск) — **сделан** (`/search`, sidecar, RRF, автостарт, `verify_mcp_hybrid.py` PASS для e5 и Qwen3).
 6. Этап 2.5: оптимизация host-части Qwen3 (AVX2 + ThreadPool) и `Qwen3-Reranker-0.6B` + реранк-стадия в `rag_search` — **сделан** (`verify_reranker.py`, `verify_mcp_rerank.py` PASS, замеры в `docs/RESULTS.md`; 46 тестов OK).
-7. Этап 2.6: ускорение реранка (кернел v2 с динамическим RTP/BM=4 + второй раунд host-оптимизаций) — **сделан** (strict exact `ones`+`full`, `max_abs_diff=0`; `/rerank` 20×512 6.52→5.33 с, MCP roundtrip −20.6%; все verify-скрипты и 46 тестов PASS; замеры в `docs/RESULTS.md`). Все подэтапы 2.1–2.6 закрыты.
+7. Этап 2.6: ускорение реранка (кернел v2 с динамическим RTP/BM=4 + второй раунд host-оптимизаций) — **сделан** (strict exact `ones`+`full`, `max_abs_diff=0`; `/rerank` 20×512 6.52→5.33 с, MCP roundtrip −20.6%; все verify-скрипты и 46 тестов PASS; замеры в `docs/RESULTS.md`).
+8. Этап 2.7: MCP-ускорение реранка без C++/NPU — **сделан** (кэш скоров `rerank_cache`, батчевый ранний выход, bucket-усечение 257..288→256; 54 теста OK; замеры в `docs/RESULTS.md`). C++-часть (attention, double-buffered BO) и SmoothQuant — следующие ветки после профилирования/калибровки.

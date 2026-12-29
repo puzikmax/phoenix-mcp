@@ -19,6 +19,8 @@ the lexical BM25 path keeps working.
 
 from __future__ import annotations
 
+import hashlib
+import math
 import sys
 import threading
 import time
@@ -50,6 +52,33 @@ def chunk_embed_text(row: dict[str, Any]) -> str:
 def chunk_rerank_text(row: dict[str, Any]) -> str:
     """Document text passed to the cross-encoder reranker for one chunk."""
     return chunk_embed_text(row)
+
+
+def _rerank_cache_key(
+    model: str,
+    instruction: str,
+    max_tokens: int,
+    bucket_tokens: int,
+    bucket_slack: int,
+    query: str,
+    document: str,
+) -> str:
+    """Stable cache key: any input that changes the scored token pair invalidates it."""
+    h = hashlib.sha256()
+    parts = (
+        model,
+        instruction,
+        str(max_tokens),
+        str(bucket_tokens),
+        str(bucket_slack),
+        query,
+        document,
+    )
+    for part in parts:
+        raw = part.encode("utf-8", errors="replace")
+        h.update(len(raw).to_bytes(8, "little"))
+        h.update(raw)
+    return h.hexdigest()
 
 
 class EmbeddingService:
@@ -584,102 +613,169 @@ class EmbeddingService:
         if not rdir.is_dir():
             out["error"] = f"reranker model directory not found: {rdir}"
             return out
+        effective_instruction = (
+            config.rerank_instruction() if instruction is None else instruction
+        )
+        max_tokens = config.rerank_max_tokens()
+        bucket_on = config.rerank_bucket_pack() and max_tokens >= 512
+        bucket_tokens = 256 if bucket_on else 0
+        bucket_slack = config.rerank_bucket_slack() if bucket_on else 0
+        n = len(documents)
+        timings: dict[str, Any] = {}
 
-        timings: dict[str, float] = {}
-        t0 = time.perf_counter()
-        try:
-            inputs = self._tokenizer.encode_rerank(
-                query,
-                documents,
-                instruction=config.rerank_instruction() if instruction is None else instruction,
-                model_dir=rdir,
-                max_tokens=config.rerank_max_tokens(),
-            )
-        except Exception as exc:  # noqa: BLE001
-            out["error"] = f"tokenizer unavailable: {exc}"
-            return out
-        timings["tokenize_ms"] = (time.perf_counter() - t0) * 1000.0
-        if not isinstance(inputs, list) or len(inputs) != len(documents):
-            out["error"] = "tokenizer returned malformed rerank sequences"
-            return out
-
-        # Fast path: one POST /rerank to the running daemon; only ensure/retry
-        # on connection errors or 5xx (matching search_vectors).
-        t1 = time.perf_counter()
-        try:
-            resp = self._client.rerank(inputs, timeout=config.rerank_timeout())
-        except Exception as exc:  # noqa: BLE001
-            status = getattr(exc, "status", None)
-            if status is not None and 400 <= status < 500:
-                err = str(exc)
-                health = None
-                try:
-                    health = self._client.health()
-                except Exception:  # noqa: BLE001
-                    health = None
-                rr_health = health.get("reranker") if isinstance(health, dict) else None
-                if isinstance(rr_health, dict) and rr_health.get("model") and str(
-                    rr_health.get("model")
-                ) != model_name:
-                    out["error"] = (
-                        f"reranker model mismatch: engine={rr_health.get('model')}, "
-                        f"expected={model_name}"
-                    )
-                elif isinstance(health, dict) and not rr_health:
-                    out["error"] = f"engine has no reranker loaded ({err})"
-                else:
-                    out["error"] = f"rerank failed: {err}"
-                return out
-            desired = config.model_spec(config.embed_model_key()) or next(
-                iter(config.MODEL_SPECS.values())
-            )
+        cache_keys: list[str] = []
+        cached: dict[str, tuple[float, float]] = {}
+        if config.rerank_cache_enabled():
+            cache_keys = [
+                _rerank_cache_key(
+                    model_name,
+                    effective_instruction,
+                    max_tokens,
+                    bucket_tokens,
+                    bucket_slack,
+                    query,
+                    doc,
+                )
+                for doc in documents
+            ]
+            t_cache = time.perf_counter()
             try:
-                health = self._client.ensure(desired)
-            except Exception as exc2:  # noqa: BLE001
-                out["error"] = f"engine unavailable: {exc2}"
+                cached = self.store.rerank_cache_get(cache_keys)
+            except Exception:  # noqa: BLE001 - cache must never break search
+                cached = {}
+            timings["cache_ms"] = (time.perf_counter() - t_cache) * 1000.0
+        # Invalid/non-finite cache rows are treated as misses.
+        for key, (score, diff) in list(cached.items()):
+            if not (math.isfinite(score) and math.isfinite(diff)):
+                cached.pop(key, None)
+
+        scores_all: list[float] = [0.0] * n
+        diffs_all: list[float] = [0.0] * n
+        hit_indices: list[int] = []
+        miss_indices: list[int] = []
+        for i, key in enumerate(cache_keys):
+            hit = cached.get(key)
+            if hit is not None:
+                hit_indices.append(i)
+                scores_all[i], diffs_all[i] = hit
+            else:
+                miss_indices.append(i)
+        if not cache_keys:
+            miss_indices = list(range(n))
+        timings["cache_hits"] = len(hit_indices)
+        timings["cache_misses"] = len(miss_indices)
+
+        if miss_indices:
+            miss_docs = [documents[i] for i in miss_indices]
+            t0 = time.perf_counter()
+            try:
+                inputs = self._tokenizer.encode_rerank(
+                    query,
+                    miss_docs,
+                    instruction=effective_instruction,
+                    model_dir=rdir,
+                    max_tokens=max_tokens,
+                    bucket_tokens=bucket_tokens,
+                    bucket_slack=bucket_slack,
+                )
+            except Exception as exc:  # noqa: BLE001
+                out["error"] = f"tokenizer unavailable: {exc}"
                 return out
-            timings["ensure_ms"] = (time.perf_counter() - t1) * 1000.0
-            rr_health = health.get("reranker") if isinstance(health, dict) else None
-            if not isinstance(rr_health, dict) or not rr_health.get("loaded"):
-                out["error"] = "engine running without reranker (restart daemon to load it)"
+            timings["tokenize_ms"] = (time.perf_counter() - t0) * 1000.0
+            if not isinstance(inputs, list) or len(inputs) != len(miss_docs):
+                out["error"] = "tokenizer returned malformed rerank sequences"
                 return out
+
+            # Fast path: one POST /rerank to the running daemon; only ensure/retry
+            # on connection errors or 5xx (matching search_vectors).
+            t1 = time.perf_counter()
             try:
                 resp = self._client.rerank(inputs, timeout=config.rerank_timeout())
-            except Exception as exc3:  # noqa: BLE001
-                out["error"] = f"rerank failed: {exc3}"
-                return out
-        timings["client_ms"] = (time.perf_counter() - t1) * 1000.0
+            except Exception as exc:  # noqa: BLE001
+                status = getattr(exc, "status", None)
+                if status is not None and 400 <= status < 500:
+                    err = str(exc)
+                    health = None
+                    try:
+                        health = self._client.health()
+                    except Exception:  # noqa: BLE001
+                        health = None
+                    rr_health = health.get("reranker") if isinstance(health, dict) else None
+                    if isinstance(rr_health, dict) and rr_health.get("model") and str(
+                        rr_health.get("model")
+                    ) != model_name:
+                        out["error"] = (
+                            f"reranker model mismatch: engine={rr_health.get('model')}, "
+                            f"expected={model_name}"
+                        )
+                    elif isinstance(health, dict) and not rr_health:
+                        out["error"] = f"engine has no reranker loaded ({err})"
+                    else:
+                        out["error"] = f"rerank failed: {err}"
+                    return out
+                desired = config.model_spec(config.embed_model_key()) or next(
+                    iter(config.MODEL_SPECS.values())
+                )
+                try:
+                    health = self._client.ensure(desired)
+                except Exception as exc2:  # noqa: BLE001
+                    out["error"] = f"engine unavailable: {exc2}"
+                    return out
+                timings["ensure_ms"] = (time.perf_counter() - t1) * 1000.0
+                rr_health = health.get("reranker") if isinstance(health, dict) else None
+                if not isinstance(rr_health, dict) or not rr_health.get("loaded"):
+                    out["error"] = "engine running without reranker (restart daemon to load it)"
+                    return out
+                try:
+                    resp = self._client.rerank(inputs, timeout=config.rerank_timeout())
+                except Exception as exc3:  # noqa: BLE001
+                    out["error"] = f"rerank failed: {exc3}"
+                    return out
+            timings["client_ms"] = (time.perf_counter() - t1) * 1000.0
 
-        if not isinstance(resp, dict):
-            out["error"] = "engine returned malformed rerank response"
-            return out
-        n = len(documents)
-        raw_scores = resp.get("scores")
-        raw_diffs = resp.get("logit_diffs")
-        try:
-            scores = [float(x) for x in raw_scores] if isinstance(raw_scores, list) else []
-            diffs = [float(x) for x in raw_diffs] if isinstance(raw_diffs, list) else []
-        except (TypeError, ValueError):
-            scores, diffs = [], []
-        if len(scores) != n or len(diffs) != n:
-            out["error"] = (
-                f"engine /rerank returned malformed response (scores={len(scores)}, "
-                f"diffs={len(diffs)}, expected={n})"
-            )
-            return out
-        for src, dst in (
-            ("total_ms", "engine_total_ms"),
-            ("npu_ms", "engine_npu_ms"),
-            ("host_ms", "engine_host_ms"),
-        ):
+            if not isinstance(resp, dict):
+                out["error"] = "engine returned malformed rerank response"
+                return out
+            n_miss = len(miss_docs)
+            raw_scores = resp.get("scores")
+            raw_diffs = resp.get("logit_diffs")
             try:
-                timings[dst] = float(resp.get(src, 0.0))
+                scores = [float(x) for x in raw_scores] if isinstance(raw_scores, list) else []
+                diffs = [float(x) for x in raw_diffs] if isinstance(raw_diffs, list) else []
             except (TypeError, ValueError):
-                pass
-        out["model"] = str(resp.get("model") or model_name)
+                scores, diffs = [], []
+            if len(scores) != n_miss or len(diffs) != n_miss:
+                out["error"] = (
+                    f"engine /rerank returned malformed response (scores={len(scores)}, "
+                    f"diffs={len(diffs)}, expected={n_miss})"
+                )
+                return out
+            for src, dst in (
+                ("total_ms", "engine_total_ms"),
+                ("npu_ms", "engine_npu_ms"),
+                ("host_ms", "engine_host_ms"),
+            ):
+                try:
+                    timings[dst] = float(resp.get(src, 0.0))
+                except (TypeError, ValueError):
+                    pass
+            out["model"] = str(resp.get("model") or model_name)
+            for pos, idx in enumerate(miss_indices):
+                scores_all[idx] = scores[pos]
+                diffs_all[idx] = diffs[pos]
+            if cache_keys:
+                entries = [
+                    (cache_keys[idx], scores[pos], diffs[pos])
+                    for pos, idx in enumerate(miss_indices)
+                    if math.isfinite(scores[pos]) and math.isfinite(diffs[pos])
+                ]
+                try:
+                    self.store.rerank_cache_put_many(entries)
+                except Exception:  # noqa: BLE001 - cache must never break search
+                    pass
         out["count"] = n
-        out["scores"] = scores
-        out["logit_diffs"] = diffs
+        out["scores"] = scores_all
+        out["logit_diffs"] = diffs_all
         out["timings"] = timings
         out["ok"] = True
         return out
@@ -725,6 +821,10 @@ class EmbeddingService:
             sidecar_size = 0
         rate = (session_chunks / session_sec) if session_sec > 0 else 0.0
         rdir = config.reranker_dir()
+        try:
+            cache_entries = self.store.rerank_cache_count()
+        except Exception:  # noqa: BLE001
+            cache_entries = 0
         rerank_info = {
             "enabled": config.rerank_enabled(),
             "model": config.reranker_model_name(),
@@ -732,6 +832,12 @@ class EmbeddingService:
             "dir_exists": rdir.is_dir(),
             "top": config.rerank_top(),
             "max_tokens": config.rerank_max_tokens(),
+            "cache_enabled": config.rerank_cache_enabled(),
+            "cache_entries": cache_entries,
+            "batch": config.rerank_batch_size(),
+            "early_exit": config.rerank_early_exit(),
+            "bucket": config.rerank_bucket_pack() and config.rerank_max_tokens() >= 512,
+            "bucket_slack": config.rerank_bucket_slack(),
         }
         return {
             "enabled": enabled,

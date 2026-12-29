@@ -57,6 +57,43 @@ class RerankTemplateHelperTests(unittest.TestCase):
         )
         self.assertEqual(resp["ids"][0][39:-9], list(range(100, 100 + 16)))
 
+    def test_bucket_pack_trims_257_288_to_256(self) -> None:
+        helper, _tok, prefix, suffix = self._helper()
+        instruction, query = "i", "q"
+        body_prefix = f"<Instruct>: {instruction}\n<Query>: {query}\n<Document>: "
+
+        def doc_for_total(total: int) -> str:
+            body_len = total - len(prefix) - len(suffix)
+            return "x" * (body_len - len(body_prefix))
+
+        totals = [256, 257, 288, 289, 512]
+        docs = [doc_for_total(t) for t in totals]
+        resp = helper.encode_rerank(
+            "M", 512, instruction, query, docs, bucket_tokens=256, bucket_slack=32
+        )
+        self.assertTrue(resp["ok"])
+        # 257..288 are trimmed to exactly 256; <=256 and >288 keep their length.
+        self.assertEqual(resp["lengths"], [256, 256, 256, 289, 512])
+        self.assertEqual(resp["bucket_trimmed"], 2)
+        for seq in resp["ids"]:
+            self.assertEqual(seq[:39], prefix)
+            self.assertEqual(seq[-9:], suffix)
+        # The fixed instruction/query prefix is never cut away.
+        long_query = "q" * 200
+        long_prefix = f"<Instruct>: {instruction}\n<Query>: {long_query}\n<Document>: "
+        doc = "x" * max(1, (288 - len(prefix) - len(suffix)) - len(long_prefix))
+        resp2 = helper.encode_rerank(
+            "M", 512, instruction, long_query, [doc], bucket_tokens=256, bucket_slack=32
+        )
+        self.assertEqual(resp2["bucket_trimmed"], 0)
+        self.assertGreater(len(resp2["ids"][0]), 256)
+        # No slack -> no trimming.
+        resp3 = helper.encode_rerank(
+            "M", 512, instruction, query, [docs[1]], bucket_tokens=256, bucket_slack=0
+        )
+        self.assertEqual(resp3["lengths"], [257])
+        self.assertEqual(resp3["bucket_trimmed"], 0)
+
     def test_minimal_budget_and_errors(self) -> None:
         helper, _tok, _prefix, _suffix = self._helper()
         ok = helper.encode_rerank("M", 49, None, "q", ["d"])

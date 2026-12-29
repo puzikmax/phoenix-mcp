@@ -207,6 +207,8 @@ class TokenizerClient:
         instruction: str,
         model_dir: str | Path,
         max_tokens: int,
+        bucket_tokens: int = 0,
+        bucket_slack: int = 0,
         timeout: float = 120.0,
     ) -> list[list[int]]:
         """Tokenizes query/document pairs with the reranker chat template."""
@@ -219,6 +221,8 @@ class TokenizerClient:
             "instruction": str(instruction),
             "query": str(query),
             "documents": list(documents),
+            "bucket_tokens": int(bucket_tokens),
+            "bucket_slack": int(bucket_slack),
         }
         with self._lock:
             last_exc: Exception | None = None

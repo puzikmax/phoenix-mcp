@@ -13,10 +13,10 @@ from unittest import mock
 from _helpers import write
 
 from npu_rag_mcp import config, vectors
-from npu_rag_mcp.embeddings import EmbeddingService
+from npu_rag_mcp.embeddings import EmbeddingService, _pack_rerank_inputs
 from npu_rag_mcp.engine_client import EngineError
 from npu_rag_mcp.indexer import Indexer
-from npu_rag_mcp.search import _rerank_candidates, do_search, rrf_fuse
+from npu_rag_mcp.search import _rerank_candidates, _rerank_pool_size, do_search, rrf_fuse
 from npu_rag_mcp.store import Store
 
 _WORD_RE = re.compile(r"[0-9A-Za-z_]+")
@@ -251,6 +251,45 @@ class RRFUnitTests(unittest.TestCase):
         self.assertAlmostEqual(fused[0]["score"], 2 / 61)
 
 
+class RerankPackTests(unittest.TestCase):
+    def test_pairs_longest_with_shortest_under_limit(self) -> None:
+        inputs = [[1] * 100, [2] * 400, [3] * 200, [4] * 300]
+        packed, order = _pack_rerank_inputs(inputs)
+        self.assertEqual(order, [1, 0, 3, 2])
+        self.assertEqual(packed, [inputs[1], inputs[0], inputs[3], inputs[2]])
+
+    def test_longest_over_limit_stays_single(self) -> None:
+        inputs = [[1] * 500, [2] * 20, [3] * 300]
+        packed, order = _pack_rerank_inputs(inputs)
+        self.assertEqual(order, [0, 2, 1])
+        self.assertEqual(packed, [inputs[0], inputs[2], inputs[1]])
+
+    def test_equal_lengths_keep_original_order(self) -> None:
+        inputs = [[1] * 10, [2] * 10, [3] * 10]
+        packed, order = _pack_rerank_inputs(inputs)
+        self.assertEqual(order, [0, 1, 2])
+        self.assertEqual(packed, inputs)
+
+
+class RerankPoolTests(unittest.TestCase):
+    def test_narrows_pool_when_bm25_and_vector_top_agree(self) -> None:
+        bm25 = [{"id": 7}, {"id": 8}]
+        vec = [{"id": 7, "score": 0.90}, {"id": 8, "score": 0.75}, {"id": 9, "score": 0.1}]
+        with mock.patch.dict(
+            os.environ, {"NPU_RAG_RERANK": "1", "NPU_RAG_RERANK_TOP": "20"}
+        ):
+            self.assertEqual(_rerank_pool_size(3, bm25, vec), 6)
+            self.assertEqual(_rerank_pool_size(10, bm25, vec), 10)
+            # Margin too small keeps the full pool.
+            vec_close = [{"id": 7, "score": 0.90}, {"id": 8, "score": 0.80}]
+            self.assertEqual(_rerank_pool_size(3, bm25, vec_close), 20)
+            # Top ids differ -> keep full pool.
+            vec_diff = [{"id": 8, "score": 0.90}, {"id": 7, "score": 0.50}]
+            self.assertEqual(_rerank_pool_size(3, bm25, vec_diff), 20)
+        with mock.patch.dict(os.environ, {"NPU_RAG_RERANK": "0"}):
+            self.assertEqual(_rerank_pool_size(3, bm25, vec), 3)
+
+
 class EmbeddingFixture(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -427,6 +466,40 @@ class EmbeddingServiceTests(EmbeddingFixture):
         self.assertIn("hybrid BM25+vector RRF", out2)
         self.assertIn("docs/alpha.md", out2)
 
+    def test_backfill_flushes_sidecar_in_rare_batches(self) -> None:
+        for i in range(12):
+            write(
+                self.root / "docs" / f"extra_{i}.md",
+                f"# Extra {i}\n\nextra chunk {i} quota_{i} zar_{i} unique_{i}\n",
+            )
+        self.indexer.trigger()
+        self.assertTrue(
+            wait_until(
+                lambda: not self.indexer.snapshot()["busy"]
+                and not self.indexer.snapshot()["pending"]
+                and self.store.stats()["chunks"] >= 12
+            )
+        )
+        writes: list[int] = []
+        orig_write = vectors.write_sidecar
+
+        def counting_write(*args, **kwargs):
+            writes.append(1)
+            return orig_write(*args, **kwargs)
+
+        with mock.patch.object(vectors, "write_sidecar", side_effect=counting_write):
+            self.service.activate()
+            self.wait_backfill()
+        batches = len(self.client.embed_calls)
+        self.assertGreaterEqual(batches, 5)
+        # One initial empty sidecar write + a flush every 4 batches (plus tail).
+        self.assertLessEqual(len(writes), 1 + (batches + 3) // 4)
+        self.assertLess(len(writes), 1 + batches)
+        hdr = vectors.read_sidecar_header(config.vectors_path(self.root))
+        total = self.store.stats()["chunks"]
+        self.assertEqual(hdr["count"], total)
+        self.assertEqual(set(vectors.read_sidecar_ids(config.vectors_path(self.root))), self.store.all_chunk_ids())
+
     def test_vector_only_candidate_joined_from_sqlite(self) -> None:
         # Stub embedder returning a vector hit for a chunk absent from BM25 results.
         beta_chunk = None
@@ -521,6 +594,58 @@ class RerankServiceTests(EmbeddingFixture):
         self.assertEqual(partial["timings"]["cache_hits"], 1)
         self.assertEqual(partial["timings"]["cache_misses"], 1)
         self.assertEqual(self.store.rerank_cache_count(), 3)
+
+    def test_rerank_packs_misses_by_length_and_restores_order(self) -> None:
+        self.enable_rerank()
+        self.client.rerank_score_fn = lambda seq: float(seq[0])
+
+        def fake_encode(query, documents, **kwargs):
+            out = []
+            for doc in documents:
+                n = int(doc[1:])
+                out.append([100 + n] * n)
+            return out
+
+        self.tokenizer.encode_rerank = fake_encode
+        docs = ["d100", "d400", "d200", "d300"]
+        res = self.service.rerank("q", docs)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["scores"], [200.0, 500.0, 300.0, 400.0])
+        self.assertEqual(self.client.rerank_calls[-1], [400, 100, 300, 200])
+
+    def test_rerank_cache_lookup_feeds_search_batches_with_only_misses(self) -> None:
+        self.enable_rerank()
+        docs = ["doc one", "doc two", "doc three"]
+        first = self.service.rerank("alpha", docs)
+        self.assertTrue(first["ok"], first)
+        lookup = self.service.rerank_cache_lookup(
+            "alpha", ["doc one", "doc two", "doc three", "doc four"]
+        )
+        self.assertEqual(set(lookup["hits"]), {0, 1, 2})
+        self.assertEqual(lookup["hits"][0][0], first["scores"][0])
+        self.assertEqual(lookup["timings"]["cache_hits"], 3)
+        self.assertEqual(lookup["timings"]["cache_misses"], 1)
+        candidates = [
+            {
+                "id": i + 1,
+                "path": "",
+                "start_line": 1,
+                "end_line": 1,
+                "symbol": "",
+                "content": doc,
+                "score": 1.0 / (i + 1),
+            }
+            for i, doc in enumerate(["doc one", "doc two", "doc three", "doc four"])
+        ]
+        with mock.patch.dict(os.environ, {"NPU_RAG_RERANK_EARLY_EXIT": "0"}):
+            chosen, info = _rerank_candidates(self.service, "alpha", candidates, k=2)
+        self.assertTrue(info["applied"])
+        self.assertEqual(info["count"], 4)
+        self.assertEqual(info["timings"]["cache_hits"], 3)
+        self.assertEqual(info["timings"]["cache_misses"], 1)
+        self.assertEqual(len(self.client.rerank_calls), 2)
+        self.assertEqual(len(self.client.rerank_calls[-1]), 1)  # only "doc four" miss
+        self.assertEqual(len(chosen), 2)
 
     def test_rerank_cache_key_respects_model_inputs(self) -> None:
         self.enable_rerank()
@@ -757,6 +882,83 @@ class RerankEarlyExitTests(unittest.TestCase):
         self.assertEqual(info["pool"], 5)
         self.assertEqual([c["id"] for c in chosen], [1, 2])
         self.assertEqual(len(calls), 1)  # remaining 3 candidates skipped
+
+    def test_cache_prefetch_confident_top_skips_npu(self) -> None:
+        env = {
+            "NPU_RAG_RERANK": "1",
+            "NPU_RAG_RERANK_BATCH": "2",
+            "NPU_RAG_RERANK_EARLY_EXIT": "1",
+            "NPU_RAG_RERANK_EARLY_MIN_SCORE": "0.80",
+            "NPU_RAG_RERANK_EARLY_MARGIN": "0.30",
+        }
+        lookups: list[list[str]] = []
+
+        class Stub:
+            def rerank_cache_lookup(self, query, documents):
+                lookups.append(list(documents))
+                return {
+                    "hits": {0: (0.95, 4.0), 1: (0.10, -3.0)},
+                    "timings": {"cache_hits": 2, "cache_misses": 3},
+                }
+
+            def rerank(self, query, documents):
+                raise AssertionError("cache-confident top must not call NPU")
+
+        with mock.patch.dict(os.environ, env):
+            chosen, info = _rerank_candidates(Stub(), "q", self._candidates(5), k=2)
+        self.assertEqual(len(lookups), 1)
+        self.assertEqual(len(lookups[0]), 5)
+        self.assertTrue(info["applied"])
+        self.assertTrue(info["early_exit"])
+        self.assertEqual(info["count"], 2)
+        self.assertEqual([c["id"] for c in chosen], [1, 2])
+        self.assertEqual(info["timings"]["cache_hits"], 2)
+        self.assertEqual(info["timings"]["cache_misses"], 3)
+
+    def test_cache_prefetch_batches_only_misses(self) -> None:
+        env = {
+            "NPU_RAG_RERANK": "1",
+            "NPU_RAG_RERANK_BATCH": "2",
+            "NPU_RAG_RERANK_EARLY_EXIT": "0",
+        }
+        calls: list[list[str]] = []
+
+        class Stub:
+            def rerank_cache_lookup(self, query, documents):
+                return {
+                    "hits": {0: (0.20, -2.0), 4: (0.25, -2.0)},
+                    "timings": {"cache_hits": 2, "cache_misses": 3},
+                }
+
+            def rerank(self, query, documents):
+                calls.append(list(documents))
+                scores = []
+                for doc in documents:
+                    if "doc 1" in doc:
+                        scores.append(0.95)
+                    elif "doc 3" in doc:
+                        scores.append(0.30)
+                    else:
+                        scores.append(0.10)
+                return {
+                    "ok": True,
+                    "model": "StubReranker",
+                    "scores": scores,
+                    "logit_diffs": [float(s) for s in scores],
+                    "timings": {"engine_total_ms": 1.0},
+                }
+
+        with mock.patch.dict(os.environ, env):
+            chosen, info = _rerank_candidates(Stub(), "q", self._candidates(5), k=2)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls[0]), 2)
+        self.assertEqual(len(calls[1]), 1)
+        self.assertTrue(all("doc 0" not in d for batch in calls for d in batch))
+        self.assertTrue(all("doc 4" not in d for batch in calls for d in batch))
+        self.assertEqual([c["id"] for c in chosen], [2, 4])
+        self.assertEqual(info["count"], 5)
+        self.assertEqual(info["timings"]["cache_hits"], 2)
+        self.assertEqual(info["timings"]["cache_misses"], 3)
 
     def test_continues_when_margin_is_small_or_disabled(self) -> None:
         docs = [f"doc {i}" for i in range(5)]

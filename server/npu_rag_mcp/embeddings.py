@@ -38,6 +38,43 @@ META_VERSION = "embed_version"
 META_COUNT = "embed_count"
 META_UPDATED = "embed_updated_at"
 
+_RERANK_MAX_POS = 512
+_VECTOR_FLUSH_BATCHES = 4
+_VECTOR_FLUSH_SECONDS = 2.0
+
+
+def _pack_rerank_inputs(inputs: list[list[int]]) -> tuple[list[list[int]], list[int]]:
+    """Orders rerank sequences so the engine can pack adjacent pairs into M=512.
+
+    The engine packs consecutive sequences while their total length is <= 512,
+    so a greedy two-pointer order (longest + shortest) avoids leaving large
+    sequences as solo M=512 passes. Returns (packed_inputs, packed_to_original).
+    """
+    n = len(inputs)
+    if n <= 1:
+        return list(inputs), list(range(n))
+    by_len = sorted(range(n), key=lambda i: (len(inputs[i]), i))
+    lo, hi = 0, n - 1
+    order: list[int] = []
+    while lo <= hi:
+        if lo == hi:
+            order.append(by_len[lo])
+            break
+        short_i = by_len[lo]
+        long_i = by_len[hi]
+        if len(inputs[short_i]) == len(inputs[long_i]):
+            order.extend(by_len[lo : hi + 1])
+            break
+        if len(inputs[long_i]) + len(inputs[short_i]) <= _RERANK_MAX_POS:
+            order.append(long_i)
+            order.append(short_i)
+            hi -= 1
+            lo += 1
+        else:
+            order.append(long_i)
+            hi -= 1
+    return [inputs[i] for i in order], order
+
 
 def chunk_embed_text(row: dict[str, Any]) -> str:
     """Stable text representation of a chunk sent to the embedding model."""
@@ -296,6 +333,18 @@ class EmbeddingService:
             except Exception as exc:  # noqa: BLE001 - keep the worker alive
                 msg = f"{type(exc).__name__}: {exc}"
                 retry = max(0.5, config.engine_retry_seconds())
+                with self._lock:
+                    if self._vectors and self._dim > 0 and self._model_name:
+                        try:
+                            vectors.write_sidecar(
+                                self.sidecar_path, self._dim, self._vectors.items()
+                            )
+                            self._set_meta_locked(
+                                self._model_name, self._dim, len(self._vectors)
+                            )
+                            self._meta_count = len(self._vectors)
+                        except Exception:  # noqa: BLE001 - retry flush on next run
+                            pass
                 with self._cond:
                     self._phase = "waiting"
                     self._current = ""
@@ -332,6 +381,18 @@ class EmbeddingService:
         batch_chunks = config.embed_batch_chunks()
         batch_tokens = config.embed_batch_tokens()
         fetch_limit = max(batch_chunks * 2, batch_chunks + 1)
+        flush_batches = 0
+        last_flush = time.monotonic()
+        dirty = False
+
+        def flush_locked() -> None:
+            nonlocal flush_batches, last_flush, dirty
+            vectors.write_sidecar(self.sidecar_path, self._dim, self._vectors.items())
+            self._set_meta_locked(self._model_name, self._dim, len(self._vectors))
+            self._meta_count = len(self._vectors)
+            flush_batches = 0
+            last_flush = time.monotonic()
+            dirty = False
 
         while not self._stop:
             existing_ids = self.store.all_chunk_ids()
@@ -342,10 +403,11 @@ class EmbeddingService:
                 if stale:
                     for cid in stale:
                         self._vectors.pop(cid, None)
-                    vectors.write_sidecar(self.sidecar_path, self._dim, self._vectors.items())
-                    self._set_meta_locked(self._model_name, self._dim, len(self._vectors))
-                    self._meta_count = len(self._vectors)
+                    flush_locked()
             if not missing:
+                with self._lock:
+                    if dirty:
+                        flush_locked()
                 self._set_phase("idle")
                 break
 
@@ -376,6 +438,9 @@ class EmbeddingService:
 
             for group in groups:
                 if self._stop:
+                    with self._lock:
+                        if dirty:
+                            flush_locked()
                     return
                 self._set_phase("embedding", str(group[0][0].get("path") or ""))
                 inputs = [ids for _, ids in group]
@@ -398,15 +463,21 @@ class EmbeddingService:
                     new_rows[int(row["id"])] = vectors.pack_fp16([float(x) for x in vec])
                 with self._lock:
                     self._vectors.update(new_rows)
-                    vectors.write_sidecar(self.sidecar_path, expect_dim, self._vectors.items())
-                    self._set_meta_locked(self._model_name, expect_dim, len(self._vectors))
-                    self._meta_count = len(self._vectors)
+                    dirty = True
+                    flush_batches += 1
                     self._session_chunks += len(group)
                     self._session_tokens += sum(len(ids) for _, ids in group)
                     self._session_embed_seconds += dt
                     self._last_batch_ms = dt * 1000.0
                     self._last_embed_at = time.time()
+                    if (
+                        flush_batches >= _VECTOR_FLUSH_BATCHES
+                        or time.monotonic() - last_flush >= _VECTOR_FLUSH_SECONDS
+                    ):
+                        flush_locked()
         with self._lock:
+            if dirty:
+                flush_locked()
             self._phase = "idle" if not self._stop else self._phase
             self._current = ""
 
@@ -585,6 +656,79 @@ class EmbeddingService:
         out["ok"] = True
         return out
 
+    def _rerank_settings(self, instruction: str | None) -> tuple[str, int, int, int]:
+        effective_instruction = (
+            config.rerank_instruction() if instruction is None else instruction
+        )
+        max_tokens = config.rerank_max_tokens()
+        bucket_on = config.rerank_bucket_pack() and max_tokens >= 512
+        bucket_tokens = 256 if bucket_on else 0
+        bucket_slack = config.rerank_bucket_slack() if bucket_on else 0
+        return effective_instruction, max_tokens, bucket_tokens, bucket_slack
+
+    def rerank_cache_lookup(
+        self,
+        query: str,
+        documents: list[str],
+        *,
+        instruction: str | None = None,
+    ) -> dict[str, Any]:
+        """Fetches all cached query/document rerank scores without touching NPU."""
+        out: dict[str, Any] = {
+            "hits": {},
+            "model": config.reranker_model_name(),
+            "timings": {
+                "cache_ms": 0.0,
+                "cache_hits": 0,
+                "cache_misses": len(documents),
+            },
+        }
+        if (
+            not documents
+            or not config.rerank_enabled()
+            or not config.rerank_cache_enabled()
+        ):
+            return out
+        rdir = config.reranker_dir()
+        if not rdir.is_dir():
+            return out
+        effective_instruction, max_tokens, bucket_tokens, bucket_slack = (
+            self._rerank_settings(instruction)
+        )
+        model_name = config.reranker_model_name()
+        cache_keys = [
+            _rerank_cache_key(
+                model_name,
+                effective_instruction,
+                max_tokens,
+                bucket_tokens,
+                bucket_slack,
+                query,
+                doc,
+            )
+            for doc in documents
+        ]
+        t0 = time.perf_counter()
+        try:
+            cached = self.store.rerank_cache_get(cache_keys)
+        except Exception:  # noqa: BLE001 - cache must never break search
+            cached = {}
+        timings = out["timings"]
+        timings["cache_ms"] = (time.perf_counter() - t0) * 1000.0
+        hits: dict[int, tuple[float, float]] = {}
+        for i, key in enumerate(cache_keys):
+            hit = cached.get(key)
+            if hit is None:
+                continue
+            score, diff = hit
+            if math.isfinite(score) and math.isfinite(diff):
+                hits[i] = (score, diff)
+        timings["cache_hits"] = len(hits)
+        timings["cache_misses"] = len(documents) - len(hits)
+        out["hits"] = hits
+        out["model"] = model_name
+        return out
+
     def rerank(
         self,
         query: str,
@@ -613,13 +757,9 @@ class EmbeddingService:
         if not rdir.is_dir():
             out["error"] = f"reranker model directory not found: {rdir}"
             return out
-        effective_instruction = (
-            config.rerank_instruction() if instruction is None else instruction
+        effective_instruction, max_tokens, bucket_tokens, bucket_slack = (
+            self._rerank_settings(instruction)
         )
-        max_tokens = config.rerank_max_tokens()
-        bucket_on = config.rerank_bucket_pack() and max_tokens >= 512
-        bucket_tokens = 256 if bucket_on else 0
-        bucket_slack = config.rerank_bucket_slack() if bucket_on else 0
         n = len(documents)
         timings: dict[str, Any] = {}
 
@@ -686,11 +826,15 @@ class EmbeddingService:
                 out["error"] = "tokenizer returned malformed rerank sequences"
                 return out
 
+            # Pack longest+shortest adjacent pairs so the engine can fit two
+            # sequences into one M=512 pass; map scores back to miss order below.
+            packed_inputs, packed_order = _pack_rerank_inputs(inputs)
+
             # Fast path: one POST /rerank to the running daemon; only ensure/retry
             # on connection errors or 5xx (matching search_vectors).
             t1 = time.perf_counter()
             try:
-                resp = self._client.rerank(inputs, timeout=config.rerank_timeout())
+                resp = self._client.rerank(packed_inputs, timeout=config.rerank_timeout())
             except Exception as exc:  # noqa: BLE001
                 status = getattr(exc, "status", None)
                 if status is not None and 400 <= status < 500:
@@ -727,7 +871,7 @@ class EmbeddingService:
                     out["error"] = "engine running without reranker (restart daemon to load it)"
                     return out
                 try:
-                    resp = self._client.rerank(inputs, timeout=config.rerank_timeout())
+                    resp = self._client.rerank(packed_inputs, timeout=config.rerank_timeout())
                 except Exception as exc3:  # noqa: BLE001
                     out["error"] = f"rerank failed: {exc3}"
                     return out
@@ -740,16 +884,23 @@ class EmbeddingService:
             raw_scores = resp.get("scores")
             raw_diffs = resp.get("logit_diffs")
             try:
-                scores = [float(x) for x in raw_scores] if isinstance(raw_scores, list) else []
-                diffs = [float(x) for x in raw_diffs] if isinstance(raw_diffs, list) else []
+                raw_scores = (
+                    [float(x) for x in raw_scores] if isinstance(raw_scores, list) else []
+                )
+                raw_diffs = [float(x) for x in raw_diffs] if isinstance(raw_diffs, list) else []
             except (TypeError, ValueError):
-                scores, diffs = [], []
-            if len(scores) != n_miss or len(diffs) != n_miss:
+                raw_scores, raw_diffs = [], []
+            if len(raw_scores) != n_miss or len(raw_diffs) != n_miss:
                 out["error"] = (
-                    f"engine /rerank returned malformed response (scores={len(scores)}, "
-                    f"diffs={len(diffs)}, expected={n_miss})"
+                    f"engine /rerank returned malformed response (scores={len(raw_scores)}, "
+                    f"diffs={len(raw_diffs)}, expected={n_miss})"
                 )
                 return out
+            scores = [0.0] * n_miss
+            diffs = [0.0] * n_miss
+            for packed_pos, orig_pos in enumerate(packed_order):
+                scores[orig_pos] = raw_scores[packed_pos]
+                diffs[orig_pos] = raw_diffs[packed_pos]
             for src, dst in (
                 ("total_ms", "engine_total_ms"),
                 ("npu_ms", "engine_npu_ms"),

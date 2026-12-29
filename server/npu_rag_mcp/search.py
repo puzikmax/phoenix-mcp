@@ -237,6 +237,33 @@ def _early_exit_confident(scores: list[float]) -> bool:
     )
 
 
+_RERANK_NARROW_VECTOR_MARGIN = 0.12
+_RERANK_NARROW_MIN_POOL = 6
+
+
+def _rerank_pool_size(
+    k: int,
+    bm25_results: list[dict[str, Any]],
+    vector_hits: list[dict[str, Any]],
+) -> int:
+    pool = max(k, config.rerank_top()) if config.rerank_enabled() else k
+    if not config.rerank_enabled() or not bm25_results or len(vector_hits) < 2:
+        return pool
+    try:
+        bm25_top = int(bm25_results[0]["id"])
+        vec_top = int(vector_hits[0]["id"])
+        vec_score = float(vector_hits[0].get("score", 0.0))
+        vec_second = float(vector_hits[1].get("score", 0.0))
+    except (KeyError, TypeError, ValueError):
+        return pool
+    if (
+        bm25_top == vec_top
+        and vec_score - vec_second >= _RERANK_NARROW_VECTOR_MARGIN
+    ):
+        return min(pool, max(k, _RERANK_NARROW_MIN_POOL))
+    return pool
+
+
 def _rerank_candidates(
     embedder: Any,
     query: str,
@@ -259,17 +286,53 @@ def _rerank_candidates(
         info["error"] = "reranker unavailable"
         return candidates[:k], info
 
-    batch_size = config.rerank_batch_size()
-    if batch_size <= 0 or batch_size >= len(candidates):
-        batch_size = len(candidates)
-    scores: list[float] = []
-    timings: dict[str, Any] = {}
     model_name = config.reranker_model_name()
+    all_docs = [chunk_rerank_text(r) for r in candidates]
+    scores_by_idx: dict[int, float] = {}
+    timings: dict[str, Any] = {}
+    prefetch_used = False
+    lookup = getattr(embedder, "rerank_cache_lookup", None)
+    if callable(lookup):
+        try:
+            cache_view = lookup(query, all_docs)
+        except Exception:  # noqa: BLE001 - cache lookup must never break search
+            cache_view = None
+        if isinstance(cache_view, dict):
+            prefetch_used = True
+            hits = cache_view.get("hits")
+            if isinstance(hits, dict):
+                for key, val in hits.items():
+                    try:
+                        idx = int(key)
+                        score = float(val[0])
+                    except (IndexError, KeyError, TypeError, ValueError):
+                        continue
+                    if 0 <= idx < len(candidates) and math.isfinite(score):
+                        scores_by_idx[idx] = score
+            raw_lookup_timings = cache_view.get("timings")
+            if isinstance(raw_lookup_timings, dict):
+                _merge_timings(timings, raw_lookup_timings)
+
+    early_enabled = config.rerank_early_exit()
     early_stopped = False
-    batch_start = 0
-    while batch_start < len(candidates):
-        batch = candidates[batch_start : batch_start + batch_size]
-        docs = [chunk_rerank_text(r) for r in batch]
+    if (
+        early_enabled
+        and len(scores_by_idx) < len(candidates)
+        and len(scores_by_idx) >= k
+        and _early_exit_confident(list(scores_by_idx.values()))
+    ):
+        early_stopped = True
+    miss_indices = (
+        []
+        if early_stopped
+        else [i for i in range(len(candidates)) if i not in scores_by_idx]
+    )
+    batch_size = config.rerank_batch_size()
+    if batch_size <= 0 or batch_size >= len(miss_indices):
+        batch_size = max(1, len(miss_indices))
+    for batch_start in range(0, len(miss_indices), batch_size):
+        batch_idx = miss_indices[batch_start : batch_start + batch_size]
+        docs = [all_docs[i] for i in batch_idx]
         try:
             rr = fn(query, docs)
         except Exception as exc:  # noqa: BLE001
@@ -283,33 +346,41 @@ def _rerank_candidates(
             part = [float(x) for x in (rr.get("scores") or [])]
         except (TypeError, ValueError):
             part = []
-        if len(part) != len(batch) or not all(math.isfinite(s) for s in part):
+        if len(part) != len(batch_idx) or not all(math.isfinite(s) for s in part):
             info["error"] = "malformed rerank scores"
             return candidates[:k], info
-        scores.extend(part)
-        _merge_timings(timings, rr.get("timings"))
+        for pos, idx in enumerate(batch_idx):
+            scores_by_idx[idx] = part[pos]
+        rr_timings = rr.get("timings")
+        if prefetch_used and isinstance(rr_timings, dict):
+            rr_timings = {
+                k: v
+                for k, v in rr_timings.items()
+                if k not in ("cache_ms", "cache_hits", "cache_misses")
+            }
+        _merge_timings(timings, rr_timings)
         model_name = str(rr.get("model") or model_name)
-        batch_start += len(batch)
+        next_start = batch_start + len(batch_idx)
         if (
-            config.rerank_early_exit()
-            and batch_start < len(candidates)
-            and len(scores) >= k
-            and _early_exit_confident(scores)
+            early_enabled
+            and next_start < len(miss_indices)
+            and len(scores_by_idx) >= k
+            and _early_exit_confident(list(scores_by_idx.values()))
         ):
             early_stopped = True
             break
 
-    order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
+    order = sorted(scores_by_idx, key=lambda i: (-scores_by_idx[i], i))
     for rank, i in enumerate(order, 1):
-        candidates[i]["rerank_score"] = scores[i]
+        candidates[i]["rerank_score"] = scores_by_idx[i]
         candidates[i]["rerank_rank"] = rank
-        candidates[i]["score"] = scores[i]
+        candidates[i]["score"] = scores_by_idx[i]
     chosen = [candidates[i] for i in order[:k]]
     info.update(
         {
             "applied": True,
             "model": model_name,
-            "count": len(scores),
+            "count": len(scores_by_idx),
             "pool": len(candidates),
             "top": len(chosen),
             "early_exit": early_stopped,
@@ -408,7 +479,7 @@ def do_search(
         except Exception as exc:  # noqa: BLE001
             vec = {"ok": False, "hits": [], "error": f"{type(exc).__name__}: {exc}", "model": "", "count": 0}
         if vec.get("ok"):
-            pool_n = max(k, config.rerank_top()) if config.rerank_enabled() else k
+            pool_n = _rerank_pool_size(k, results, vec.get("hits") or [])
             fused = rrf_fuse(results, vec.get("hits") or [], pool_n, config.RRF_K)
             missing_ids = [e["id"] for e in fused if e["bm25_result"] is None]
             rows = store.get_chunks_by_ids(missing_ids) if missing_ids else {}

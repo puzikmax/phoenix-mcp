@@ -196,6 +196,18 @@ _RERANK_MODEL_NAMES = {
 }
 
 
+def detect_projects_root(workspace: Path) -> Path | None:
+    """Find the JetBrains projects folder containing `workspace` (e.g. IdeaProjects)."""
+    try:
+        ws = workspace.resolve()
+    except OSError:
+        ws = workspace
+    for parent in (ws, *ws.parents):
+        if parent.name.casefold() == "ideaprojects":
+            return parent if parent.is_dir() else None
+    return None
+
+
 def expected_models() -> dict:
     """Models/options expected by the MCP layer from environment variables."""
     raw_embed = os.environ.get(
@@ -789,11 +801,20 @@ class IndexMonitor:
 # ---------------------------------------------------------------------------
 
 class Collector:
-    def __init__(self, workspace: Path, interval: float = 1.0) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        interval: float = 1.0,
+        projects_root: Path | None = None,
+    ) -> None:
         self.workspace = workspace
         self.home = data_home()
         self.url = engine_url()
         self.interval = interval
+        if projects_root is not None:
+            self.projects_root: Path | None = Path(projects_root).expanduser().resolve()
+        else:
+            self.projects_root = detect_projects_root(workspace)
         self.proc_sampler = ProcessSampler()
         self.health = HealthChecker(self.url, timeout=0.4)
         self.log = EngineLogMonitor(self.home / "engine.log")
@@ -829,24 +850,51 @@ class Collector:
         if not force and now - self._last_discovery < self._discovery_interval:
             return
         self._last_discovery = now
+        # key -> (workspace path, explicit index dir or None for expected default)
+        desired: dict[str, tuple[Path, Path | None]] = {}
+        if self.projects_root is not None:
+            try:
+                for child in self.projects_root.iterdir():
+                    if not child.is_dir() or child.name.startswith("."):
+                        continue
+                    try:
+                        resolved = child.resolve()
+                    except OSError:
+                        resolved = child
+                    desired[workspace_key(resolved)] = (resolved, None)
+            except OSError:
+                pass
         root = self.home / "indexes"
-        dirs: dict[str, Path] = {}
         try:
-            for child in root.iterdir():
-                if child.is_dir() and (child / "index.sqlite").exists():
-                    dirs[child.name] = child
+            children = list(root.iterdir()) if root.exists() else []
         except OSError:
-            pass
+            children = []
+        for child in children:
+            if not child.is_dir():
+                continue
+            db_path = child / "index.sqlite"
+            if not db_path.exists():
+                continue
+            key = child.name
+            if key in desired:
+                desired[key] = (desired[key][0], child)
+            else:
+                ws_raw = self._read_index_workspace(db_path)
+                ws_path = Path(ws_raw) if ws_raw else Path(child.name)
+                desired[key] = (ws_path, child)
+        if self._selected_key not in desired:
+            cur = self._monitors.get(self._selected_key)
+            ws_path = cur.workspace if cur is not None else self.workspace
+            desired[self._selected_key] = (ws_path, None)
         for key in list(self._monitors):
-            if key not in dirs and key != self._selected_key:
+            if key not in desired:
                 del self._monitors[key]
-        for key, child in dirs.items():
+        for key, (ws_path, idx_dir) in desired.items():
             if key in self._monitors:
                 continue
-            ws_raw = self._read_index_workspace(child / "index.sqlite")
-            ws_path = Path(ws_raw) if ws_raw else Path(child.name)
+            index_dir = idx_dir or (self.home / "indexes" / key)
             self._monitors[key] = IndexMonitor(
-                ws_path, self.home, refresh_seconds=5.0, index_dir=child
+                ws_path, self.home, refresh_seconds=5.0, index_dir=index_dir
             )
 
     def select_workspace(self, key: str) -> None:
@@ -989,6 +1037,17 @@ class Collector:
                         )
             elif rr_loaded:
                 issues.append("реранкер загружен, но NPU_RAG_RERANK=0")
+        if isinstance(index_info, dict) and not index_info.get("present"):
+            if index_info.get("workspace"):
+                checked = True
+                err = index_info.get("error")
+                if err:
+                    issues.append(f"индекс: {err}")
+                else:
+                    issues.append(
+                        f"индекс не найден — запустите rag_index для "
+                        f"{Path(str(index_info.get('workspace'))).name or 'workspace'}"
+                    )
         if isinstance(index_info, dict) and index_info.get("present"):
             checked = True
             im = str(index_info.get("embed_model") or "")
@@ -1773,11 +1832,28 @@ class MonitorApp:
         tk.Label(header, textvariable=self.sub_var, bg=BG, fg=MUTED,
                  font=self.f_small, anchor="w").pack(fill="x", pady=(3, 0))
 
-        # Workspaces card (clickable list)
+        # Workspaces card (clickable, scrollable list)
         self.ws_title = tk.StringVar(value="WORKSPACE")
         ws_card = self._card(main, self.ws_title)
-        self.ws_list_frame = tk.Frame(ws_card, bg=CARD)
-        self.ws_list_frame.pack(fill="x")
+        self.ws_wrap = tk.Frame(ws_card, bg=CARD)
+        self.ws_wrap.pack(fill="x")
+        self.ws_wrap.grid_columnconfigure(0, weight=1)
+        self.ws_wrap.grid_rowconfigure(0, weight=1)
+        self.ws_canvas = tk.Canvas(
+            self.ws_wrap, bg=CARD, highlightthickness=0, bd=0, height=18
+        )
+        self.ws_canvas.grid(row=0, column=0, sticky="ew")
+        self.ws_scroll = tk.Scrollbar(
+            self.ws_wrap, orient="vertical", command=self.ws_canvas.yview
+        )
+        self.ws_canvas.configure(yscrollcommand=self.ws_scroll.set)
+        self.ws_list_frame = tk.Frame(self.ws_canvas, bg=CARD)
+        self._ws_window_id = self.ws_canvas.create_window(
+            (0, 0), window=self.ws_list_frame, anchor="nw"
+        )
+        self.ws_list_frame.bind("<Configure>", self._on_ws_frame_configure)
+        self.ws_canvas.bind("<Configure>", self._on_ws_canvas_configure)
+        self.ws_canvas.bind("<MouseWheel>", self._on_ws_mousewheel)
 
         # Engine card
         eng = self._card(main, "ДВИЖОК")
@@ -1905,6 +1981,55 @@ class MonitorApp:
 
     # -- workspace list --------------------------------------------------
 
+    def _on_ws_canvas_configure(self, event) -> None:
+        try:
+            self.ws_canvas.itemconfigure(self._ws_window_id, width=event.width)
+        except tk.TclError:
+            pass
+
+    def _on_ws_frame_configure(self, _event) -> None:
+        try:
+            self.ws_canvas.configure(scrollregion=self.ws_canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def _on_ws_mousewheel(self, event):
+        try:
+            total = self.ws_list_frame.winfo_reqheight()
+            height = self.ws_canvas.winfo_height()
+            if total > height and event.delta:
+                step = -int(event.delta / 120) if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
+                if step == 0:
+                    step = -1 if event.delta > 0 else 1
+                self.ws_canvas.yview_scroll(step * 2, "units")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _fit_ws_canvas(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.ws_list_frame.update_idletasks()
+            heights = [
+                r["frame"].winfo_reqheight()
+                for r in self._ws_rows.values()
+                if r["frame"].winfo_exists()
+            ]
+            heights = [h for h in heights if h > 1]
+            row_h = max(heights) if heights else 18
+            total = self.ws_list_frame.winfo_reqheight()
+            visible = min(total, row_h * 6) if self._ws_rows else total
+            self.ws_canvas.configure(height=max(1, visible))
+            self.ws_canvas.configure(scrollregion=self.ws_canvas.bbox("all"))
+            if total > visible:
+                self.ws_scroll.grid(row=0, column=1, sticky="ns")
+            else:
+                self.ws_scroll.grid_forget()
+                self.ws_canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
     def _set_ws_bg(self, row: dict, bg: str) -> None:
         for key in ("frame", "mark", "text_lbl", "warn_lbl"):
             try:
@@ -1999,7 +2124,9 @@ class MonitorApp:
                             "<Leave>",
                             lambda _e, k=key: self._hover_ws(k, False),
                         )
+                        widget.bind("<MouseWheel>", self._on_ws_mousewheel)
                     self._ws_rows[key] = row
+            self.root.after_idle(self._fit_ws_canvas)
 
         for item in clean:
             key = str(item["key"])
@@ -2008,9 +2135,10 @@ class MonitorApp:
                 continue
             selected = bool(item.get("selected"))
             row["selected"] = selected
+            present = bool(item.get("present", True))
             name = clip_middle(str(item.get("name") or "?"), 26)
-            if not item.get("present", True):
-                text = f"{name}  индекс не найден"
+            if not present:
+                text = f"{name}  не индексирован"
             else:
                 files_n = int(item.get("files") or 0)
                 chunks_n = int(item.get("chunks") or 0)
@@ -2018,6 +2146,7 @@ class MonitorApp:
                 cov_s = f"{float(cov):.0f}%" if cov is not None else "—"
                 text = f"{name}  {files_n} ф · {chunks_n} ч · {cov_s}"
             row["text_var"].set(text)
+            row["text_lbl"].config(fg=TEXT if present else MUTED)
             row["mark"].config(
                 text="●" if selected else " ",
                 fg=ACCENT if selected else CARD,
@@ -2410,6 +2539,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="стартовый workspace; показываются все найденные индексы, клик переключает",
     )
     parser.add_argument(
+        "--projects-root",
+        default=None,
+        help="папка с проектами для списка workspace (по умолчанию — ближайшая IdeaProjects)",
+    )
+    parser.add_argument(
         "--interval",
         type=float,
         default=1.0,
@@ -2436,6 +2570,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     workspace = Path(args.workspace).expanduser().resolve()
+    projects_root = (
+        Path(args.projects_root).expanduser().resolve()
+        if args.projects_root else None
+    )
     interval = max(0.5, float(args.interval))
 
     if args.once:
@@ -2443,7 +2581,9 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
-        collector = Collector(workspace, interval=interval)
+        collector = Collector(
+            workspace, interval=interval, projects_root=projects_root
+        )
         snap = collector.collect(force_health=True)
         print(json.dumps(snap, ensure_ascii=False, indent=2))
         return 0
@@ -2456,7 +2596,9 @@ def main(argv: list[str] | None = None) -> int:
     root = tk.Tk()
     root.withdraw()
 
-    collector = Collector(workspace, interval=interval)
+    collector = Collector(
+        workspace, interval=interval, projects_root=projects_root
+    )
     out_q: queue.Queue = queue.Queue(maxsize=8)
     collector_thread = CollectorThread(collector, interval, out_q)
     collector_thread.start()

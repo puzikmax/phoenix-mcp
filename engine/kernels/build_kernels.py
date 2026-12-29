@@ -27,6 +27,7 @@ of truth); the 12 unified modes are compiled in parallel (MAX_BUILD_WORKERS).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -40,6 +41,9 @@ OUT_DIR = HERE.parent / "build" / "kernels"
 KERNEL = HERE / "gemm_i8_batched.py"
 UNIFIED_KERNEL = HERE / "gemm_i8_unified.py"
 
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
 # Single source of truth: shapes, tags and M variants live in the kernel file.
 import gemm_i8_unified as unified_kernel  # noqa: E402
 
@@ -51,12 +55,8 @@ MAX_BUILD_WORKERS = 6
 
 # Standalone shapes (M, K, N, m, k, n) for gemm_bench.
 PRESETS: dict[str, list[tuple[int, int, int, int, int, int]]] = {
-    name: [
-        (M, K, N, *TILE)
-        for (K, N) in cfg["shapes"]
-        for M in M_VARIANTS
-    ]
-    for name, cfg in UNIFIED_PRESETS.items()
+    name: [(M, K, N, *TILE) for (M, K, N) in unified_kernel.mode_table(name)]
+    for name in UNIFIED_PRESETS
 }
 
 
@@ -134,6 +134,7 @@ def _compile_unified_mode(
     out["dt"] = time.time() - t0
     out["rc"] = proc.returncode
     if proc.returncode != 0 or not mx.exists() or not mi.exists():
+        out["rc"] = proc.returncode or -2
         out["log"] = (proc.stdout[-4000:] + "\n" + proc.stderr[-4000:]).strip()
     return out
 
@@ -143,14 +144,22 @@ def compile_unified(preset: str, out_dir: Path, force: bool) -> None:
     m, k, n = TILE
     tag = cfg["tag"]
     modes = unified_kernel.mode_table(preset)
-    kernel = UNIFIED_KERNEL
     xcl = out_dir / f"{tag}_{m}x{k}x{n}.xclbin"
     inst_files = [out_dir / f"{tag}_m{i:02d}.bin" for i in range(len(modes))]
-    if not force and xcl.exists() and all(p.exists() for p in inst_files):
+    tmp_root = out_dir / cfg["tmp"]
+    source_sha = hashlib.sha256(UNIFIED_KERNEL.read_bytes()).hexdigest()
+    stamp = tmp_root / "source.sha256"
+    try:
+        cached_source = stamp.read_text(encoding="ascii").strip()
+    except OSError:
+        cached_source = ""
+    source_cached = cached_source == source_sha
+    if not force and not source_cached:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+    if not force and source_cached and xcl.exists() and all(p.exists() for p in inst_files):
         print(f"[skip] unified {preset} ({xcl.name} + {len(inst_files)} insts exist)")
         return
 
-    tmp_root = out_dir / cfg["tmp"]
     env = os.environ.copy()
     env["NPU_RUNTIME"] = "xrt"
 
@@ -224,6 +233,8 @@ def compile_unified(preset: str, out_dir: Path, force: bool) -> None:
     shutil.copyfile(xclbins[0], xcl)
     for i, src in enumerate(built_insts):
         shutil.copyfile(src, inst_files[i])
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(source_sha + "\n", encoding="ascii")
     print(f"[ok] installed {xcl.name} ({xcl.stat().st_size} B) + "
           f"{len(inst_files)} inst streams into {out_dir}")
 

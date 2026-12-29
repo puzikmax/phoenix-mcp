@@ -18,7 +18,7 @@ namespace {
 
 struct RunProf {
   long calls = 0;
-  double acopy = 0, async = 0, runobj = 0, wait = 0, csync = 0;
+  double acopy = 0, async = 0, runobj = 0, start = 0, wait = 0, csync = 0;
 };
 
 RunProf& run_prof() {
@@ -75,17 +75,31 @@ struct NpuUnifiedCtx::Impl {
     size_t bytes = 0;
   };
 
+  struct Slot {
+    std::unique_ptr<xrt::bo> bo_a;
+    std::unique_ptr<xrt::bo> bo_c;
+    int8_t* a_map = nullptr;
+    int32_t* c_map = nullptr;
+    std::unique_ptr<xrt::run> run;
+    bool pending = false;
+    double submit_ms = 0.0;
+    long long seq = -1;
+    long long c_sz = 0;
+  };
+
+  static constexpr int kNumSlots = 2;
+
   int max_m = 0, max_k = 0, max_n = 0;
   std::unique_ptr<xrt::device> device;
   xrt::xclbin xclbin;
   std::unique_ptr<xrt::hw_context> context;
   std::unique_ptr<xrt::kernel> kernel;
-  std::unique_ptr<xrt::bo> bo_a;
-  std::unique_ptr<xrt::bo> bo_c;
-  int8_t* a_map = nullptr;
-  int32_t* c_map = nullptr;
+  std::unique_ptr<Slot> slots[kNumSlots];
   size_t a_cap = 0;
   size_t c_cap = 0;
+  long long next_seq = 0;
+  long long next_wait_seq = 0;
+  double last_exec_end_ms = 0.0;
   std::string kernel_name;
   std::vector<Instr> instrs;
   std::vector<Weight> weights;
@@ -93,12 +107,25 @@ struct NpuUnifiedCtx::Impl {
   void destroy() {
     weights.clear();
     instrs.clear();
-    c_map = nullptr;
-    a_map = nullptr;
-    bo_c.reset();
-    bo_a.reset();
+    for (auto& s : slots) s.reset();
     kernel.reset();
     context.reset();
+  }
+
+  // xrt::run is reused across submissions; only recreate it after an error,
+  // since set_arg(0, 3u) is invariant for all kernel launches.
+  void recreate_run(Slot& sl) {
+    sl.pending = false;
+    if (!kernel) {
+      sl.run.reset();
+      return;
+    }
+    try {
+      sl.run = std::make_unique<xrt::run>(*kernel);
+      sl.run->set_arg(0, 3u);
+    } catch (...) {
+      sl.run.reset();
+    }
   }
 };
 
@@ -135,13 +162,19 @@ bool NpuUnifiedCtx::create(const std::string& xclbin_path,
     p->context = std::make_unique<xrt::hw_context>(*p->device, p->xclbin.get_uuid());
     p->kernel = std::make_unique<xrt::kernel>(*p->context, p->kernel_name);
 
-    p->bo_a = std::make_unique<xrt::bo>(*p->device, p->a_cap,
-                                        XRT_BO_FLAGS_HOST_ONLY, p->kernel->group_id(3));
-    p->bo_c = std::make_unique<xrt::bo>(*p->device, p->c_cap,
-                                        XRT_BO_FLAGS_HOST_ONLY, p->kernel->group_id(5));
-    p->a_map = p->bo_a->map<int8_t*>();
-    p->c_map = p->bo_c->map<int32_t*>();
-    if (!p->a_map || !p->c_map) throw std::runtime_error("bo map returned null");
+    for (int i = 0; i < Impl::kNumSlots; ++i) {
+      auto s = std::make_unique<Impl::Slot>();
+      s->bo_a = std::make_unique<xrt::bo>(*p->device, p->a_cap, XRT_BO_FLAGS_HOST_ONLY,
+                                          p->kernel->group_id(3));
+      s->bo_c = std::make_unique<xrt::bo>(*p->device, p->c_cap, XRT_BO_FLAGS_HOST_ONLY,
+                                          p->kernel->group_id(5));
+      s->a_map = s->bo_a->map<int8_t*>();
+      s->c_map = s->bo_c->map<int32_t*>();
+      if (!s->a_map || !s->c_map) throw std::runtime_error("bo map returned null");
+      s->run = std::make_unique<xrt::run>(*p->kernel);
+      s->run->set_arg(0, 3u);
+      p->slots[i] = std::move(s);
+    }
 
     p->instrs.reserve(instr_paths.size());
     for (const auto& path : instr_paths) {
@@ -207,6 +240,8 @@ bool NpuUnifiedCtx::add_weight(const int8_t* data, size_t bytes, int K, int N,
   }
 }
 
+int NpuUnifiedCtx::num_slots() const { return impl_ ? Impl::kNumSlots : 0; }
+
 bool NpuUnifiedCtx::run(int instr_index, NpuWeightHandle w, const int8_t* A, int32_t* C_out,
                         int M, int K, int N, double* npu_ms, std::string& err) {
   const int32_t* view = nullptr;
@@ -219,16 +254,35 @@ bool NpuUnifiedCtx::run(int instr_index, NpuWeightHandle w, const int8_t* A, int
 bool NpuUnifiedCtx::run_view(int instr_index, NpuWeightHandle w, const int8_t* A,
                              const int32_t** C_view, int M, int K, int N, double* npu_ms,
                              std::string& err) {
-  if (!C_view) {
-    err = "run_view: null C_view";
-    return false;
-  }
-  *C_view = nullptr;
+  if (!submit_async(0, instr_index, w, A, M, K, N, err)) return false;
+  return wait_async(0, C_view, npu_ms, err);
+}
+
+int8_t* NpuUnifiedCtx::input_ptr(int slot) {
+  if (!impl_) return nullptr;
+  Impl& p = *impl_;
+  if (slot < 0 || slot >= Impl::kNumSlots) return nullptr;
+  Impl::Slot& sl = *p.slots[static_cast<size_t>(slot)];
+  if (sl.pending) return nullptr;
+  return sl.a_map;
+}
+
+bool NpuUnifiedCtx::submit_async(int slot, int instr_index, NpuWeightHandle w, const int8_t* A,
+                                 int M, int K, int N, std::string& err) {
   if (!impl_) {
     err = "npu ctx not created";
     return false;
   }
   Impl& p = *impl_;
+  if (slot < 0 || slot >= Impl::kNumSlots) {
+    err = "bad slot index";
+    return false;
+  }
+  Impl::Slot& sl = *p.slots[static_cast<size_t>(slot)];
+  if (sl.pending) {
+    err = "submit_async: slot already has a pending run";
+    return false;
+  }
   if (instr_index < 0 || instr_index >= static_cast<int>(p.instrs.size())) {
     err = "bad instruction index";
     return false;
@@ -260,13 +314,16 @@ bool NpuUnifiedCtx::run_view(int instr_index, NpuWeightHandle w, const int8_t* A
     // The unified kernel overwrites every element of C[M,N] (each active core
     // zeroes its L1 accumulator, accumulates over K, then drains C), so no C
     // pre-zeroing / TO_DEVICE sync is needed; only the A input is uploaded.
-    std::memcpy(p.a_map, A, a_sz);
+    // A == nullptr means the caller already wrote input_ptr(slot) directly.
+    if (A) {
+      std::memcpy(sl.a_map, A, a_sz);
+    }
     if (prof) {
       auto n = clk::now();
-      rp.acopy += std::chrono::duration<double, std::milli>(n - t).count();
+      if (A) rp.acopy += std::chrono::duration<double, std::milli>(n - t).count();
       t = n;
     }
-    p.bo_a->sync(XCL_BO_SYNC_BO_TO_DEVICE, a_sz, 0);
+    sl.bo_a->sync(XCL_BO_SYNC_BO_TO_DEVICE, a_sz, 0);
     if (prof) {
       auto n = clk::now();
       rp.async += std::chrono::duration<double, std::milli>(n - t).count();
@@ -274,39 +331,108 @@ bool NpuUnifiedCtx::run_view(int instr_index, NpuWeightHandle w, const int8_t* A
     }
 
     Impl::Instr& in = p.instrs[static_cast<size_t>(instr_index)];
-    xrt::run run(*p.kernel);
-    run.set_arg(0, 3u);
-    run.set_arg(1, *in.bo);
-    run.set_arg(2, in.ninst);
-    run.set_arg(3, *p.bo_a);
-    run.set_arg(4, *wb.bo);
-    run.set_arg(5, *p.bo_c);
+    if (!sl.run) {
+      sl.run = std::make_unique<xrt::run>(*p.kernel);
+      sl.run->set_arg(0, 3u);
+    }
+    sl.run->set_arg(1, *in.bo);
+    sl.run->set_arg(2, in.ninst);
+    sl.run->set_arg(3, *sl.bo_a);
+    sl.run->set_arg(4, *wb.bo);
+    sl.run->set_arg(5, *sl.bo_c);
     if (prof) {
       auto n = clk::now();
       rp.runobj += std::chrono::duration<double, std::milli>(n - t).count();
       t = n;
     }
-    const auto t_start = clk::now();
-    run.start();
-    auto state = run.wait(10000);
-    const auto t_end = clk::now();
+    sl.submit_ms = std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+    sl.c_sz = static_cast<long long>(c_sz);
+    auto t_start = prof ? clk::now() : clk::time_point();
+    sl.run->start();
+    if (prof) {
+      rp.start += std::chrono::duration<double, std::milli>(clk::now() - t_start).count();
+    }
+    // Commit the FIFO sequence only after start() succeeded so a failed launch
+    // does not leave a gap in next_wait_seq accounting.
+    sl.seq = p.next_seq++;
+    sl.pending = true;
+    return true;
+  } catch (const std::exception& e) {
+    err = std::string("run: ") + e.what();
+    p.recreate_run(sl);
+    return false;
+  } catch (...) {
+    err = "run: unknown exception";
+    p.recreate_run(sl);
+    return false;
+  }
+}
+
+bool NpuUnifiedCtx::wait_async(int slot, const int32_t** C_view, double* npu_ms,
+                               std::string& err) {
+  if (!C_view) {
+    err = "run_view: null C_view";
+    return false;
+  }
+  *C_view = nullptr;
+  if (!impl_) {
+    err = "npu ctx not created";
+    return false;
+  }
+  Impl& p = *impl_;
+  if (slot < 0 || slot >= Impl::kNumSlots) {
+    err = "bad slot index";
+    return false;
+  }
+  Impl::Slot& sl = *p.slots[static_cast<size_t>(slot)];
+  if (!sl.pending || !sl.run) {
+    err = "wait_async: slot has no pending run";
+    return false;
+  }
+  try {
+    using clk = std::chrono::high_resolution_clock;
+    const bool prof = run_prof_enabled();
+    RunProf& rp = run_prof();
+    auto t = clk::now();
+    auto state = sl.run->wait(10000);
+    auto t_end = clk::now();
+    const double end_ms =
+        std::chrono::duration<double, std::milli>(t_end.time_since_epoch()).count();
     if (prof) {
       rp.wait += std::chrono::duration<double, std::milli>(t_end - t).count();
     }
-    if (npu_ms) {
-      *npu_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    // The device executes submissions in FIFO order. When waits follow
+    // submission order, the kernel could only start after the previous
+    // submitted kernel finished; using max(submit, previous end) gives a
+    // queue-wait-free execution estimate. Out-of-order waits fall back to
+    // submit-to-wait elapsed.
+    double startMs = sl.submit_ms;
+    if (sl.seq == p.next_wait_seq && p.last_exec_end_ms > startMs) {
+      startMs = p.last_exec_end_ms;
     }
+    double execMs = end_ms - startMs;
+    if (execMs < 0.0) execMs = 0.0;
+    if (npu_ms) *npu_ms = execMs;
+    if (sl.seq == p.next_wait_seq) {
+      p.last_exec_end_ms = end_ms;
+      p.next_wait_seq = sl.seq + 1;
+    } else if (end_ms > p.last_exec_end_ms) {
+      p.last_exec_end_ms = end_ms;
+      p.next_wait_seq = sl.seq + 1;
+    }
+    sl.pending = false;
     if (state != ERT_CMD_STATE_COMPLETED) {
+      p.recreate_run(sl);
       char msg[128];
-      std::snprintf(msg, sizeof(msg), "run wait returned state=%d (instr %d, %dx%dx%d)",
-                    static_cast<int>(state), instr_index, M, K, N);
+      std::snprintf(msg, sizeof(msg), "run wait returned state=%d (slot %d)", static_cast<int>(state),
+                    slot);
       err = msg;
       return false;
     }
     if (prof) {
       t = clk::now();
     }
-    p.bo_c->sync(XCL_BO_SYNC_BO_FROM_DEVICE, c_sz, 0);
+    sl.bo_c->sync(XCL_BO_SYNC_BO_FROM_DEVICE, static_cast<size_t>(sl.c_sz), 0);
     if (prof) {
       auto n = clk::now();
       rp.csync += std::chrono::duration<double, std::milli>(n - t).count();
@@ -315,18 +441,20 @@ bool NpuUnifiedCtx::run_view(int instr_index, NpuWeightHandle w, const int8_t* A
         const double inv = 1.0 / 112.0;
         std::fprintf(stderr,
                      "[npu-prof] avg ms/launch over 112: acopy=%.4f async=%.4f "
-                     "runobj=%.4f startwait=%.4f csync=%.4f\n",
-                     rp.acopy * inv, rp.async * inv, rp.runobj * inv, rp.wait * inv,
-                     rp.csync * inv);
+                     "runobj=%.4f start=%.4f waitcall=%.4f csync=%.4f\n",
+                     rp.acopy * inv, rp.async * inv, rp.runobj * inv, rp.start * inv,
+                     rp.wait * inv, rp.csync * inv);
         rp = RunProf();
       }
     }
-    *C_view = p.c_map;
+    *C_view = sl.c_map;
     return true;
   } catch (const std::exception& e) {
+    p.recreate_run(sl);
     err = std::string("run: ") + e.what();
     return false;
   } catch (...) {
+    p.recreate_run(sl);
     err = "run: unknown exception";
     return false;
   }

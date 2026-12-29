@@ -446,21 +446,6 @@ ThreadPool& thread_pool() {
 
 // --- AVX2 attention helpers (head_dim = 128) ---------------------------------
 
-inline float dot128(const float* a, const float* b) {
-  __m256 s0 = _mm256_setzero_ps();
-  __m256 s1 = _mm256_setzero_ps();
-  __m256 s2 = _mm256_setzero_ps();
-  __m256 s3 = _mm256_setzero_ps();
-  for (int d = 0; d < 128; d += 32) {
-    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), s0);
-    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8), _mm256_loadu_ps(b + d + 8), s1);
-    s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 16), _mm256_loadu_ps(b + d + 16), s2);
-    s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 24), _mm256_loadu_ps(b + d + 24), s3);
-  }
-  __m256 s = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
-  return hsum256_ps(s);
-}
-
 // Four dot products of one K row against four query rows (head_dim=128),
 // reusing each loaded K chunk across the four queries.
 inline void dot4_qk(const float* k, const float* q0, const float* q1, const float* q2,
@@ -523,7 +508,18 @@ inline void dot4x2_qk(const float* k0, const float* k1, const float* q0, const f
 
 void apply_rope_head(float* v, int head_dim, const float* cos_t, const float* sin_t) {
   const int half = head_dim / 2;
-  for (int i = 0; i < half; ++i) {
+  int i = 0;
+  for (; i + 8 <= half; i += 8) {
+    const __m256 a = _mm256_loadu_ps(v + i);
+    const __m256 b = _mm256_loadu_ps(v + i + half);
+    const __m256 c = _mm256_loadu_ps(cos_t + i);
+    const __m256 s = _mm256_loadu_ps(sin_t + i);
+    const __m256 r0 = _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s));
+    const __m256 r1 = _mm256_add_ps(_mm256_mul_ps(b, c), _mm256_mul_ps(a, s));
+    _mm256_storeu_ps(v + i, r0);
+    _mm256_storeu_ps(v + i + half, r1);
+  }
+  for (; i < half; ++i) {
     const float a = v[i];
     const float b = v[i + half];
     const float c = cos_t[i];
@@ -533,21 +529,42 @@ void apply_rope_head(float* v, int head_dim, const float* cos_t, const float* si
   }
 }
 
-// Weighted sum of V rows for a block of 4 query rows. Key rows are streamed
-// once per block and reused across all four query rows (dummy rows have zero
-// weights and their outputs are not stored).
-inline void weighted_sum4(const float* v, const float* const w[4], int nkeys, float* out,
-                          int out_stride, int i0, int nq) {
+// Per-call attention sub-phase times (nanoseconds), reduced by the caller on
+// the main thread into Qwen3Core fields (avoids cross-thread writes/races).
+struct AttnProf {
+  long long qk_ns = 0;
+  long long soft_ns = 0;
+  long long pv_ns = 0;
+};
+
+constexpr int kAttnBk = 32;
+
+// In-place online-softmax PV update for a block of up to kAttnBk keys:
+//   O[a] = alpha[a] * O[a] + sum_j w[a][j] * V[j], a in [0, 4).
+// O is row-major [4][128], 32-byte aligned. Weights are already validated for
+// causal length by the caller (zero outside the active range).
+inline void online_pv_update(const float* v, const float* const w[4], const float alpha[4],
+                             int blen, float* o, bool first_block) {
   for (int d0 = 0; d0 < 128; d0 += 16) {
-    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
-    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
-    __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
-    __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+    __m256 a00, a01, a10, a11, a20, a21, a30, a31;
+    if (first_block) {
+      // Before the first block O is zero, so alpha*O is zero regardless of alpha.
+      a00 = a01 = a10 = a11 = a20 = a21 = a30 = a31 = _mm256_setzero_ps();
+    } else {
+      a00 = _mm256_mul_ps(_mm256_load_ps(o + 0 * 128 + d0), _mm256_set1_ps(alpha[0]));
+      a01 = _mm256_mul_ps(_mm256_load_ps(o + 0 * 128 + d0 + 8), _mm256_set1_ps(alpha[0]));
+      a10 = _mm256_mul_ps(_mm256_load_ps(o + 1 * 128 + d0), _mm256_set1_ps(alpha[1]));
+      a11 = _mm256_mul_ps(_mm256_load_ps(o + 1 * 128 + d0 + 8), _mm256_set1_ps(alpha[1]));
+      a20 = _mm256_mul_ps(_mm256_load_ps(o + 2 * 128 + d0), _mm256_set1_ps(alpha[2]));
+      a21 = _mm256_mul_ps(_mm256_load_ps(o + 2 * 128 + d0 + 8), _mm256_set1_ps(alpha[2]));
+      a30 = _mm256_mul_ps(_mm256_load_ps(o + 3 * 128 + d0), _mm256_set1_ps(alpha[3]));
+      a31 = _mm256_mul_ps(_mm256_load_ps(o + 3 * 128 + d0 + 8), _mm256_set1_ps(alpha[3]));
+    }
     const float* w0 = w[0];
     const float* w1 = w[1];
     const float* w2 = w[2];
     const float* w3 = w[3];
-    for (int j = 0; j < nkeys; ++j) {
+    for (int j = 0; j < blen; ++j) {
       const float* vj = v + static_cast<size_t>(j) * 128 + d0;
       const __m256 v0 = _mm256_loadu_ps(vj);
       const __m256 v1 = _mm256_loadu_ps(vj + 8);
@@ -564,37 +581,32 @@ inline void weighted_sum4(const float* v, const float* const w[4], int nkeys, fl
       a30 = _mm256_fmadd_ps(p, v0, a30);
       a31 = _mm256_fmadd_ps(p, v1, a31);
     }
-    float* o0 = out + static_cast<size_t>(i0) * out_stride + d0;
-    _mm256_storeu_ps(o0, a00);
-    _mm256_storeu_ps(o0 + 8, a01);
-    if (nq > 1) {
-      float* o1 = o0 + out_stride;
-      _mm256_storeu_ps(o1, a10);
-      _mm256_storeu_ps(o1 + 8, a11);
-    }
-    if (nq > 2) {
-      float* o2 = o0 + 2 * out_stride;
-      _mm256_storeu_ps(o2, a20);
-      _mm256_storeu_ps(o2 + 8, a21);
-    }
-    if (nq > 3) {
-      float* o3 = o0 + 3 * out_stride;
-      _mm256_storeu_ps(o3, a30);
-      _mm256_storeu_ps(o3 + 8, a31);
-    }
+    _mm256_store_ps(o + 0 * 128 + d0, a00);
+    _mm256_store_ps(o + 0 * 128 + d0 + 8, a01);
+    _mm256_store_ps(o + 1 * 128 + d0, a10);
+    _mm256_store_ps(o + 1 * 128 + d0 + 8, a11);
+    _mm256_store_ps(o + 2 * 128 + d0, a20);
+    _mm256_store_ps(o + 2 * 128 + d0 + 8, a21);
+    _mm256_store_ps(o + 3 * 128 + d0, a30);
+    _mm256_store_ps(o + 3 * 128 + d0 + 8, a31);
   }
 }
 
 // Causal self-attention for ONE query head of one sequence. Q/K/V are
 // head-major contiguous slices [L, 128]; RoPE has already been applied to Q/K.
-// Processes query rows in blocks of 4: K/V rows are shared across the block,
-// then softmax + V weighted sum run in cache-friendly tiles.
+// Processes query rows in blocks of 4 and keys online in blocks of kAttnBk:
+// QK scores, softmax rescaling (m/l) and the V weighted sum are fused per key
+// block, so no full [4][L] score matrix is materialized or re-read.
 void attention_head(const float* q, const float* k, const float* v, float* out, int L,
-                    int out_stride) {
+                    int out_stride, AttnProf* prof = nullptr) {
   const float scale = 1.0f / std::sqrt(128.0f);
-  alignas(32) float scores[4 * kMaxSeqLen];
-  float* srow[4] = {scores, scores + kMaxSeqLen, scores + 2 * kMaxSeqLen,
-                    scores + 3 * kMaxSeqLen};
+  alignas(32) float scores[4 * kAttnBk];
+  float* srow[4] = {scores, scores + kAttnBk, scores + 2 * kAttnBk,
+                    scores + 3 * kAttnBk};
+  alignas(32) float o_acc[4 * 128];
+  const bool timing = prof != nullptr;
+  using aclk = std::chrono::steady_clock;
+  long long qk_ns = 0, soft_ns = 0, pv_ns = 0;
   for (int i0 = 0; i0 < L; i0 += 4) {
     const int nq = std::min(4, L - i0);
     const int max_i = i0 + nq - 1;
@@ -604,64 +616,109 @@ void attention_head(const float* q, const float* k, const float* v, float* out, 
       const int qi = std::min(i0 + a, L - 1);
       qrows[a] = q + static_cast<size_t>(qi) * 128;
     }
-    int j = 0;
-    for (; j + 1 < nkeys; j += 2) {
-      const float* k0 = k + static_cast<size_t>(j) * 128;
-      const float* k1 = k0 + 128;
-      float d0[4], d1[4];
-      dot4x2_qk(k0, k1, qrows[0], qrows[1], qrows[2], qrows[3], d0, d1);
+    float m_row[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_row[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool has[4] = {false, false, false, false};
+
+    for (int j0 = 0; j0 < nkeys; j0 += kAttnBk) {
+      const int blen = std::min(kAttnBk, nkeys - j0);
+      const float* kb = k + static_cast<size_t>(j0) * 128;
+      auto t0 = timing ? aclk::now() : aclk::time_point();
+
+      int j = 0;
+      for (; j + 1 < blen; j += 2) {
+        float d0[4], d1[4];
+        dot4x2_qk(kb + static_cast<size_t>(j) * 128,
+                  kb + static_cast<size_t>(j + 1) * 128, qrows[0], qrows[1], qrows[2],
+                  qrows[3], d0, d1);
+        for (int a = 0; a < 4; ++a) {
+          srow[a][j] = d0[a] * scale;
+          srow[a][j + 1] = d1[a] * scale;
+        }
+      }
+      if (j < blen) {
+        float dots[4];
+        dot4_qk(kb + static_cast<size_t>(j) * 128, qrows[0], qrows[1], qrows[2], qrows[3],
+                dots);
+        for (int a = 0; a < 4; ++a) srow[a][j] = dots[a] * scale;
+      }
+      auto t1 = timing ? aclk::now() : aclk::time_point();
+
+      // Block online-softmax update per query row.
+      float alpha[4];
       for (int a = 0; a < 4; ++a) {
-        srow[a][j] = d0[a] * scale;
-        srow[a][j + 1] = d1[a] * scale;
+        float* sr = srow[a];
+        int avail = 0;
+        if (a < nq) {
+          const int len = i0 + a + 1;  // causal keys 0..qi
+          avail = std::max(0, std::min(blen, len - j0));
+        }
+        if (avail <= 0) {
+          alpha[a] = 1.0f;
+          std::memset(sr, 0, static_cast<size_t>(blen) * sizeof(float));
+          continue;
+        }
+        __m256 vmax = _mm256_set1_ps(-1e30f);
+        int kk = 0;
+        for (; kk + 8 <= avail; kk += 8) {
+          vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(sr + kk));
+        }
+        float mx = hmax256_ps(vmax);
+        for (; kk < avail; ++kk) {
+          if (sr[kk] > mx) mx = sr[kk];
+        }
+        const float m_old = has[a] ? m_row[a] : mx;
+        const float m_new = has[a] ? std::max(m_old, mx) : mx;
+        const float al = has[a] ? std::exp(m_old - m_new) : 0.0f;
+        m_row[a] = m_new;
+        has[a] = true;
+        alpha[a] = al;
+
+        const __m256 vmx = _mm256_set1_ps(m_new);
+        __m256 vsum = _mm256_setzero_ps();
+        kk = 0;
+        for (; kk + 8 <= avail; kk += 8) {
+          const __m256 e = exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(sr + kk), vmx));
+          _mm256_storeu_ps(sr + kk, e);
+          vsum = _mm256_add_ps(vsum, e);
+        }
+        float sum = hsum256_ps(vsum);
+        for (; kk < avail; ++kk) {
+          const float e = std::exp(sr[kk] - m_new);
+          sr[kk] = e;
+          sum += e;
+        }
+        l_row[a] = l_row[a] * al + sum;
+        for (; kk < blen; ++kk) sr[kk] = 0.0f;
+      }
+      auto t2 = timing ? aclk::now() : aclk::time_point();
+
+      const float* wptr[4] = {srow[0], srow[1], srow[2], srow[3]};
+      online_pv_update(v + static_cast<size_t>(j0) * 128, wptr, alpha, blen, o_acc,
+                       j0 == 0);
+      if (timing) {
+        auto t3 = aclk::now();
+        qk_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+        soft_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
+        pv_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t3 - t2).count();
       }
     }
-    if (j < nkeys) {
-      const float* kj = k + static_cast<size_t>(j) * 128;
-      float dots[4];
-      dot4_qk(kj, qrows[0], qrows[1], qrows[2], qrows[3], dots);
-      for (int a = 0; a < 4; ++a) srow[a][j] = dots[a] * scale;
-    }
-    for (int a = 0; a < 4; ++a) {
-      float* sr = srow[a];
-      if (a >= nq) {
-        std::memset(sr, 0, static_cast<size_t>(nkeys) * sizeof(float));
-        continue;
-      }
-      const int len = i0 + a + 1;  // causal keys 0..qi
-      __m256 vmax = _mm256_set1_ps(-1e30f);
-      int kk = 0;
-      for (; kk + 8 <= len; kk += 8) {
-        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(sr + kk));
-      }
-      float mx = hmax256_ps(vmax);
-      for (; kk < len; ++kk) {
-        if (sr[kk] > mx) mx = sr[kk];
-      }
-      const __m256 vmx = _mm256_set1_ps(mx);
-      __m256 vsum = _mm256_setzero_ps();
-      kk = 0;
-      for (; kk + 8 <= len; kk += 8) {
-        const __m256 e = exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(sr + kk), vmx));
-        _mm256_storeu_ps(sr + kk, e);
-        vsum = _mm256_add_ps(vsum, e);
-      }
-      float sum = hsum256_ps(vsum);
-      for (; kk < len; ++kk) {
-        const float e = std::exp(sr[kk] - mx);
-        sr[kk] = e;
-        sum += e;
-      }
-      const float inv = 1.0f / sum;
+
+    // Final normalization by the online softmax denominator l.
+    for (int a = 0; a < nq; ++a) {
+      const float inv = 1.0f / l_row[a];
       const __m256 vinv = _mm256_set1_ps(inv);
-      kk = 0;
-      for (; kk + 8 <= len; kk += 8) {
-        _mm256_storeu_ps(sr + kk, _mm256_mul_ps(_mm256_loadu_ps(sr + kk), vinv));
+      const float* oo = o_acc + a * 128;
+      float* dst = out + static_cast<size_t>(i0 + a) * out_stride;
+      for (int d = 0; d < 128; d += 8) {
+        _mm256_storeu_ps(dst + d, _mm256_mul_ps(_mm256_load_ps(oo + d), vinv));
       }
-      for (; kk < len; ++kk) sr[kk] *= inv;
-      for (; kk < nkeys; ++kk) sr[kk] = 0.0f;
     }
-    const float* wptr[4] = {srow[0], srow[1], srow[2], srow[3]};
-    weighted_sum4(v, wptr, nkeys, out, out_stride, i0, nq);
+  }
+  if (prof) {
+    prof->qk_ns += qk_ns;
+    prof->soft_ns += soft_ns;
+    prof->pv_ns += pv_ns;
   }
 }
 
@@ -767,20 +824,58 @@ struct Qwen3Core {
   // Precomputed RoPE tables: [max_pos, head_dim/2].
   std::vector<float> rope_cos, rope_sin;
 
-  // Reusable scratch buffers (sized for the largest M variant). Q/K/V use a
-  // head-major layout [head][kMaxM][head_dim] for contiguous attention streams.
-  std::vector<float> X, Q, K, V, ctx, row, a_scale;
-  std::vector<int8_t> a_i8;
+  // Per-slot scratch buffers (sized for the largest M variant). Two sets let
+  // two independent M-groups overlap: NPU GEMMs of one group run while the
+  // host executes epilogues/attention for the other. Q/K/V use a head-major
+  // layout [head][kMaxM][head_dim] for contiguous attention streams. The int8
+  // GEMM input is written zero-copy into the NPU slot's A BO via input_ptr().
+  struct GroupScratch {
+    std::vector<float> X, Q, K, V, ctx, a_scale;
+  };
+  GroupScratch scratch[2];
+  std::vector<float> row;  // shared final-norm scratch (updated on main thread)
   double npu_acc_ms = 0.0;
   // Optional stage profiler (NPU_RAG_PROFILE=1): host time per stage.
+  const bool prof_enabled = std::getenv("NPU_RAG_PROFILE") != nullptr;
   double prof_ms[12] = {0};  // embed, pre, deq, attn, o+post, swiglu, down, final
+  // Attention sub-phase profiler accumulators (main-thread reduction only).
+  long long attn_qk_ns = 0;
+  long long attn_softmax_ns = 0;
+  long long attn_pv_ns = 0;
+
+  // One M-group driven as a small state machine between async NPU submits.
+  struct GroupRunner {
+    Qwen3Core* m = nullptr;
+    GroupScratch* s = nullptr;
+    int slot = -1;
+    int vi = 0;
+    size_t seq_base = 0;
+    EmbedResult* embed_out = nullptr;
+    RerankResult* rerank_out = nullptr;
+    int B = 0, M = 0, R = 0;
+    std::vector<int> offsets, lengths;
+    int row_pos[kMaxM] = {0};
+    int layer = 0;
+    int stage = 0;
+    bool done = false;
+    bool pending = false;
+    bool rows_parallel = false;
+    const int32_t* cur_c = nullptr;
+
+    bool init(Qwen3Core* model, GroupScratch* scratch_buf, int slot_index,
+              const std::vector<std::vector<int32_t>>& seqs, size_t i0, size_t i1, int variant,
+              EmbedResult* eo, RerankResult* ro, std::string& err);
+    bool advance(std::string& err);
+    bool wait_pending(std::string& err);
+    void submit_gemm(int shape, int Kdim, int Ndim, std::string& err, bool& ok);
+  };
 
   bool load_config(std::string& err);
   bool load_host(std::string& err);
   bool create_npu(const std::string& kdir, NpuUnifiedCtx* shared_ctx, std::string& err);
   void destroy_npu();
-  bool process_group(const std::vector<std::vector<int32_t>>& seqs, size_t i0, size_t i1, int vi,
-                     EmbedResult* embed_out, RerankResult* rerank_out, std::string& err);
+  bool process_all(const std::vector<std::vector<int32_t>>& seqs, EmbedResult* embed_out,
+                   RerankResult* rerank_out, std::string& err);
 };
 
 struct Qwen3Model::Impl : Qwen3Core {};
@@ -1026,18 +1121,18 @@ bool Qwen3Core::create_npu(const std::string& kdir, NpuUnifiedCtx* shared_ctx,
     }
   }
 
-  // Preallocate reusable scratch buffers.
-  const int H = cfg.hidden, F = cfg.ffn, D = cfg.head_dim;
+  // Preallocate one reusable scratch set per async slot.
+  const int H = cfg.hidden, D = cfg.head_dim;
   const int q_dim = cfg.heads * D;
-  const int kv_dim = cfg.kv_heads * D;
-  X.resize(static_cast<size_t>(kMaxM) * H);
-  Q.resize(static_cast<size_t>(cfg.heads) * kMaxM * D);
-  K.resize(static_cast<size_t>(cfg.kv_heads) * kMaxM * D);
-  V.resize(static_cast<size_t>(cfg.kv_heads) * kMaxM * D);
-  ctx.resize(static_cast<size_t>(kMaxM) * q_dim);
-  row.resize(static_cast<size_t>(std::max(H, F)));
-  a_scale.resize(static_cast<size_t>(kMaxM));
-  a_i8.resize(static_cast<size_t>(kMaxM) * kMaxK);
+  for (GroupScratch& s : scratch) {
+    s.X.resize(static_cast<size_t>(kMaxM) * H);
+    s.Q.resize(static_cast<size_t>(cfg.heads) * kMaxM * D);
+    s.K.resize(static_cast<size_t>(cfg.kv_heads) * kMaxM * D);
+    s.V.resize(static_cast<size_t>(cfg.kv_heads) * kMaxM * D);
+    s.ctx.resize(static_cast<size_t>(kMaxM) * q_dim);
+    s.a_scale.resize(static_cast<size_t>(kMaxM));
+  }
+  row.resize(static_cast<size_t>(H));
   return true;
 }
 
@@ -1046,15 +1141,24 @@ void Qwen3Core::destroy_npu() {
   npu = nullptr;
 }
 
-bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, size_t i0,
-                              size_t i1, int vi, EmbedResult* embed_out, RerankResult* rerank_out,
-                              std::string& err) {
-  const int B = static_cast<int>(i1 - i0);
-  const int H = cfg.hidden, F = cfg.ffn, D = cfg.head_dim;
-  const int q_dim = cfg.heads * D, kv_dim = cfg.kv_heads * D;
-  const int M = kMVariants[vi];
-  std::vector<int> offsets(static_cast<size_t>(B)), lengths(static_cast<size_t>(B));
-  int R = 0;
+bool Qwen3Core::GroupRunner::init(Qwen3Core* model, GroupScratch* scratch_buf, int slot_index,
+                                  const std::vector<std::vector<int32_t>>& seqs, size_t i0,
+                                  size_t i1, int variant, EmbedResult* eo, RerankResult* ro,
+                                  std::string& err) {
+  m = model;
+  s = scratch_buf;
+  slot = slot_index;
+  vi = variant;
+  seq_base = i0;
+  embed_out = eo;
+  rerank_out = ro;
+  const Qwen3Config& cfg = m->cfg;
+  const int H = cfg.hidden;
+  B = static_cast<int>(i1 - i0);
+  M = kMVariants[vi];
+  offsets.assign(static_cast<size_t>(B), 0);
+  lengths.assign(static_cast<size_t>(B), 0);
+  R = 0;
   for (int b = 0; b < B; ++b) {
     const int L = static_cast<int>(seqs[i0 + static_cast<size_t>(b)].size());
     offsets[static_cast<size_t>(b)] = R;
@@ -1065,9 +1169,14 @@ bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, siz
     err = "internal error: group token count exceeds M variant";
     return false;
   }
-  const int NL = static_cast<int>(layers.size());
-  double tp = now_ms();
+  rows_parallel = R >= 48;
+  for (int b = 0; b < B; ++b) {
+    const int off = offsets[static_cast<size_t>(b)];
+    const int L = lengths[static_cast<size_t>(b)];
+    for (int t = 0; t < L; ++t) row_pos[off + t] = t;
+  }
 
+  const double tp = now_ms();
   // Embedding lookup (no initial norm in Qwen3).
   for (int b = 0; b < B; ++b) {
     const auto& ids = seqs[i0 + static_cast<size_t>(b)];
@@ -1075,26 +1184,68 @@ bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, siz
     const int L = lengths[static_cast<size_t>(b)];
     for (int t = 0; t < L; ++t) {
       const int id = ids[static_cast<size_t>(t)];
-      float* xr = X.data() + static_cast<size_t>(off + t) * H;
-      if (embed_dtype == "F32") {
-        const float* src = static_cast<const float*>(embed_data) + static_cast<size_t>(id) * H;
+      float* xr = s->X.data() + static_cast<size_t>(off + t) * H;
+      if (m->embed_dtype == "F32") {
+        const float* src =
+            static_cast<const float*>(m->embed_data) + static_cast<size_t>(id) * H;
         std::memcpy(xr, src, static_cast<size_t>(H) * sizeof(float));
       } else {
         const uint16_t* src =
-            static_cast<const uint16_t*>(embed_data) + static_cast<size_t>(id) * H;
+            static_cast<const uint16_t*>(m->embed_data) + static_cast<size_t>(id) * H;
         for (int h = 0; h < H; ++h) xr[h] = bf16_to_f32(src[h]);
       }
     }
   }
-  prof_ms[0] += now_ms() - tp;
+  m->prof_ms[0] += now_ms() - tp;
 
-  int row_pos[kMaxM];
-  for (int b = 0; b < B; ++b) {
-    const int off = offsets[static_cast<size_t>(b)];
-    const int L = lengths[static_cast<size_t>(b)];
-    for (int t = 0; t < L; ++t) row_pos[off + t] = t;
+  layer = 0;
+  stage = 0;
+  done = false;
+  pending = false;
+  cur_c = nullptr;
+  return true;
+}
+
+void Qwen3Core::GroupRunner::submit_gemm(int shape, int Kdim, int Ndim, std::string& err,
+                                         bool& ok) {
+  ok = false;
+  const int mode = mode_index(vi, shape);
+  if (!m->npu->submit_async(slot, mode, m->layers[static_cast<size_t>(layer)].npu[shape],
+                           nullptr, M, Kdim, Ndim, err)) {
+    err = "NPU run failed (mode " + std::to_string(mode) + ", layer " +
+          std::to_string(layer) + "): " + err;
+    return;
   }
-  const bool rows_parallel = R >= 48;
+  pending = true;
+  ok = true;
+}
+
+bool Qwen3Core::GroupRunner::wait_pending(std::string& err) {
+  if (!pending) {
+    err = "internal error: no pending NPU run";
+    return false;
+  }
+  double nms = 0.0;
+  if (!m->npu->wait_async(slot, &cur_c, &nms, err)) {
+    pending = false;
+    err = "NPU wait failed (slot " + std::to_string(slot) + ", layer " +
+          std::to_string(layer) + "): " + err;
+    return false;
+  }
+  pending = false;
+  m->npu_acc_ms += nms;
+  return true;
+}
+
+bool Qwen3Core::GroupRunner::advance(std::string& err) {
+  if (done || pending) {
+    err = "internal error: group runner not ready";
+    return false;
+  }
+  const Qwen3Config& cfg = m->cfg;
+  const int H = cfg.hidden, F = cfg.ffn, D = cfg.head_dim;
+  const int q_dim = cfg.heads * D, kv_dim = cfg.kv_heads * D;
+  const int NL = static_cast<int>(m->layers.size());
   auto run_rows = [&](const std::function<void(int)>& fn) {
     if (rows_parallel) {
       thread_pool().parallel_for(R, fn);
@@ -1102,196 +1253,360 @@ bool Qwen3Core::process_group(const std::vector<std::vector<int32_t>>& seqs, siz
       for (int r = 0; r < R; ++r) fn(r);
     }
   };
-
-  const int32_t* cur_c = nullptr;
-  auto gemm = [&](int shape, int layer, int Kdim, int Ndim) -> bool {
-    double npu_ms = 0.0;
-    const int mode = mode_index(vi, shape);
-    if (!npu->run_view(mode, layers[static_cast<size_t>(layer)].npu[shape], a_i8.data(),
-                       &cur_c, M, Kdim, Ndim, &npu_ms, err)) {
-      err = "NPU run failed (mode " + std::to_string(mode) + ", layer " +
-            std::to_string(layer) + "): " + err;
-      return false;
+  auto input_buffer = [&]() -> int8_t* {
+    int8_t* p = m->npu->input_ptr(slot);
+    if (!p) {
+      err = "NPU input buffer unavailable (slot " + std::to_string(slot) + ")";
     }
-    npu_acc_ms += npu_ms;
-    return true;
+    return p;
   };
-
-  for (int l = 0; l < NL; ++l) {
-    const LayerW& lw = layers[static_cast<size_t>(l)];
-    tp = now_ms();
-
-    // 1) Pre-attention RMSNorm, quantize, fused QKV projection on NPU.
-    run_rows([&](int r) {
-      rmsnorm_quant_row(X.data() + static_cast<size_t>(r) * H, H, lw.in_norm_w.data(),
-                        cfg.rms_eps, a_i8.data() + static_cast<size_t>(r) * H,
-                        a_scale[static_cast<size_t>(r)]);
-    });
-    if (M > R)
-      std::memset(a_i8.data() + static_cast<size_t>(R) * H, 0,
-                  static_cast<size_t>(M - R) * H);
-    prof_ms[1] += now_ms() - tp;
-    if (!gemm(SH_QKV, l, H, lw.qkv.N)) return false;
-    tp = now_ms();
-
-    // Dequantize Q/K/V into head-major slices, fusing per-head Q/K RMSNorm
-    // and RoPE into the same pass.
-    const float* sc_qkv = lw.qkv.scale.data();
-    const int half = D / 2;
-    run_rows([&](int r) {
-      const float sa = a_scale[static_cast<size_t>(r)];
-      const int32_t* acc = cur_c + static_cast<size_t>(r) * lw.qkv.N;
-      const float* ct = rope_cos.data() + static_cast<size_t>(row_pos[r]) * half;
-      const float* st = rope_sin.data() + static_cast<size_t>(row_pos[r]) * half;
-      for (int h = 0; h < cfg.heads; ++h) {
-        float* q = Q.data() + (static_cast<size_t>(h) * kMaxM + r) * D;
-        const int base = h * D;
-        dequant_to(acc + base, sa, sc_qkv + base, D, q);
-        rmsnorm_inplace(q, D, lw.q_norm_w.data(), cfg.rms_eps);
-        apply_rope_head(q, D, ct, st);
-      }
-      for (int kh = 0; kh < cfg.kv_heads; ++kh) {
-        float* k = K.data() + (static_cast<size_t>(kh) * kMaxM + r) * D;
-        const int kbase = q_dim + kh * D;
-        dequant_to(acc + kbase, sa, sc_qkv + kbase, D, k);
-        rmsnorm_inplace(k, D, lw.k_norm_w.data(), cfg.rms_eps);
-        apply_rope_head(k, D, ct, st);
-        float* v = V.data() + (static_cast<size_t>(kh) * kMaxM + r) * D;
-        const int vbase = q_dim + kv_dim + kh * D;
-        dequant_to(acc + vbase, sa, sc_qkv + vbase, D, v);
-      }
-    });
-
-    prof_ms[2] += now_ms() - tp;
-    tp = now_ms();
-    // 2) Causal GQA attention per sequence/head on host (parallel over heads
-    // and sequences; GQA heads share their KV head slice).
-    const int group = cfg.heads / cfg.kv_heads;
-    size_t work = 0;
-    for (int b = 0; b < B; ++b)
-      work += static_cast<size_t>(lengths[static_cast<size_t>(b)]) *
-              static_cast<size_t>(lengths[static_cast<size_t>(b)]);
-    const bool use_pool = work * static_cast<size_t>(cfg.heads) >= 100000;
-    const int ntasks = B * cfg.heads;
-    auto attn_task = [&](int task) {
-      const int b = task / cfg.heads;
-      const int h = task % cfg.heads;
-      const int kh = h / group;
-      const int off = offsets[static_cast<size_t>(b)];
-      const int L = lengths[static_cast<size_t>(b)];
-      const float* q = Q.data() + (static_cast<size_t>(h) * kMaxM + off) * D;
-      const float* k = K.data() + (static_cast<size_t>(kh) * kMaxM + off) * D;
-      const float* v = V.data() + (static_cast<size_t>(kh) * kMaxM + off) * D;
-      float* o = ctx.data() + static_cast<size_t>(off) * q_dim + h * D;
-      attention_head(q, k, v, o, L, q_dim);
-    };
-    if (use_pool) {
-      thread_pool().parallel_for(ntasks, attn_task);
-    } else {
-      for (int task = 0; task < ntasks; ++task) attn_task(task);
+  while (!done) {
+    if (stage == 0) {
+      const LayerW& lw = m->layers[static_cast<size_t>(layer)];
+      double tp = now_ms();
+      int8_t* a_in = input_buffer();
+      if (!a_in) return false;
+      // Pre-attention RMSNorm, quantize directly into the NPU A BO, then run
+      // the fused QKV projection.
+      run_rows([&](int r) {
+        rmsnorm_quant_row(s->X.data() + static_cast<size_t>(r) * H, H, lw.in_norm_w.data(),
+                          cfg.rms_eps, a_in + static_cast<size_t>(r) * H,
+                          s->a_scale[static_cast<size_t>(r)]);
+      });
+      if (M > R)
+        std::memset(a_in + static_cast<size_t>(R) * H, 0,
+                    static_cast<size_t>(M - R) * H);
+      m->prof_ms[1] += now_ms() - tp;
+      bool ok = false;
+      submit_gemm(SH_QKV, H, lw.qkv.N, err, ok);
+      if (!ok) return false;
+      stage = 1;
+      return true;
     }
-    prof_ms[3] += now_ms() - tp;
-    tp = now_ms();
+    if (stage == 1) {
+      const LayerW& lw = m->layers[static_cast<size_t>(layer)];
+      // Dequantize Q/K/V into head-major slices, fusing per-head Q/K RMSNorm
+      // and RoPE into the same pass.
+      double tp = now_ms();
+      const float* sc_qkv = lw.qkv.scale.data();
+      const int half = D / 2;
+      run_rows([&](int r) {
+        const float sa = s->a_scale[static_cast<size_t>(r)];
+        const int32_t* acc = cur_c + static_cast<size_t>(r) * lw.qkv.N;
+        const float* ct = m->rope_cos.data() + static_cast<size_t>(row_pos[r]) * half;
+        const float* st = m->rope_sin.data() + static_cast<size_t>(row_pos[r]) * half;
+        for (int h = 0; h < cfg.heads; ++h) {
+          float* q = s->Q.data() + (static_cast<size_t>(h) * kMaxM + r) * D;
+          const int base = h * D;
+          dequant_to(acc + base, sa, sc_qkv + base, D, q);
+          rmsnorm_inplace(q, D, lw.q_norm_w.data(), cfg.rms_eps);
+          apply_rope_head(q, D, ct, st);
+        }
+        for (int kh = 0; kh < cfg.kv_heads; ++kh) {
+          float* k = s->K.data() + (static_cast<size_t>(kh) * kMaxM + r) * D;
+          const int kbase = q_dim + kh * D;
+          dequant_to(acc + kbase, sa, sc_qkv + kbase, D, k);
+          rmsnorm_inplace(k, D, lw.k_norm_w.data(), cfg.rms_eps);
+          apply_rope_head(k, D, ct, st);
+          float* v = s->V.data() + (static_cast<size_t>(kh) * kMaxM + r) * D;
+          const int vbase = q_dim + kv_dim + kh * D;
+          dequant_to(acc + vbase, sa, sc_qkv + vbase, D, v);
+        }
+      });
+      m->prof_ms[2] += now_ms() - tp;
 
-    // 3) Output projection + residual.
-    run_rows([&](int r) {
-      quantize_row(ctx.data() + static_cast<size_t>(r) * q_dim, q_dim,
-                   a_i8.data() + static_cast<size_t>(r) * q_dim,
-                   a_scale[static_cast<size_t>(r)]);
-    });
-    if (M > R)
-      std::memset(a_i8.data() + static_cast<size_t>(R) * q_dim, 0,
-                  static_cast<size_t>(M - R) * q_dim);
-    if (!gemm(SH_O, l, q_dim, H)) return false;
-    tp = now_ms();
-    run_rows([&](int r) {
-      const float sa = a_scale[static_cast<size_t>(r)];
-      const int32_t* acc = cur_c + static_cast<size_t>(r) * H;
-      float* x = X.data() + static_cast<size_t>(r) * H;
-      dequant_residual_add(acc, sa, lw.o.scale.data(), H, x);
-      rmsnorm_quant_row(x, H, lw.post_norm_w.data(), cfg.rms_eps,
-                        a_i8.data() + static_cast<size_t>(r) * H,
-                        a_scale[static_cast<size_t>(r)]);
-    });
-    if (M > R)
-      std::memset(a_i8.data() + static_cast<size_t>(R) * H, 0,
-                  static_cast<size_t>(M - R) * H);
-    prof_ms[4] += now_ms() - tp;
-    if (!gemm(SH_GATEUP, l, H, lw.gateup.N)) return false;
-    tp = now_ms();
-
-    // 4) SwiGLU + quantize (parallel over token rows), down + residual.
-    const float* sc_gu = lw.gateup.scale.data();
-    run_rows([&](int r) {
-      swiglu_quant_row(cur_c + static_cast<size_t>(r) * (2 * F),
-                       a_scale[static_cast<size_t>(r)], sc_gu, F,
-                       a_i8.data() + static_cast<size_t>(r) * F,
-                       a_scale[static_cast<size_t>(r)]);
-    });
-    if (M > R)
-      std::memset(a_i8.data() + static_cast<size_t>(R) * F, 0,
-                  static_cast<size_t>(M - R) * F);
-    prof_ms[6] += now_ms() - tp;
-    if (!gemm(SH_DOWN, l, F, H)) return false;
-    tp = now_ms();
-    const float* sc_d = lw.down.scale.data();
-    run_rows([&](int r) {
-      dequant_residual_add(cur_c + static_cast<size_t>(r) * H,
-                           a_scale[static_cast<size_t>(r)], sc_d, H,
-                           X.data() + static_cast<size_t>(r) * H);
-    });
-    prof_ms[7] += now_ms() - tp;
-  }
-  tp = now_ms();
-
-  // Final RMSNorm on last token of each sequence; then either L2-normalize
-  // (embedding) or dot with the tied yes/no lm_head rows (reranker).
-  for (int b = 0; b < B; ++b) {
-    const int off = offsets[static_cast<size_t>(b)];
-    const int L = lengths[static_cast<size_t>(b)];
-    const float* xlast = X.data() + static_cast<size_t>(off + L - 1) * H;
-    rmsnorm_row_to(xlast, H, final_norm_w.data(), cfg.rms_eps, row.data());
-    const size_t bi = i0 + static_cast<size_t>(b);
-    if (rerank_out) {
-      double yes = 0.0, no = 0.0;
-      for (int h = 0; h < H; ++h) {
-        const double v = static_cast<double>(row[static_cast<size_t>(h)]);
-        yes += v * static_cast<double>(head_yes[static_cast<size_t>(h)]);
-        no += v * static_cast<double>(head_no[static_cast<size_t>(h)]);
-      }
-      const float diff = static_cast<float>(yes - no);
-      const double z = static_cast<double>(diff);
-      float prob;
-      if (z >= 0.0) {
-        prob = static_cast<float>(1.0 / (1.0 + std::exp(-z)));
+      // Causal GQA attention per sequence/head on host (parallel over heads
+      // and sequences; GQA heads share their KV head slice).
+      tp = now_ms();
+      const int group = cfg.heads / cfg.kv_heads;
+      size_t work = 0;
+      for (int b = 0; b < B; ++b)
+        work += static_cast<size_t>(lengths[static_cast<size_t>(b)]) *
+                static_cast<size_t>(lengths[static_cast<size_t>(b)]);
+      const bool use_pool = work * static_cast<size_t>(cfg.heads) >= 100000;
+      const int ntasks = B * cfg.heads;
+      const bool attn_prof = m->prof_enabled;
+      std::vector<AttnProf> attn_profs;
+      if (attn_prof) attn_profs.resize(static_cast<size_t>(ntasks));
+      auto attn_task = [&](int task) {
+        const int b = task / cfg.heads;
+        const int h = task % cfg.heads;
+        const int kh = h / group;
+        const int off = offsets[static_cast<size_t>(b)];
+        const int L = lengths[static_cast<size_t>(b)];
+        const float* q = s->Q.data() + (static_cast<size_t>(h) * kMaxM + off) * D;
+        const float* k = s->K.data() + (static_cast<size_t>(kh) * kMaxM + off) * D;
+        const float* v = s->V.data() + (static_cast<size_t>(kh) * kMaxM + off) * D;
+        float* o = s->ctx.data() + static_cast<size_t>(off) * q_dim + h * D;
+        attention_head(q, k, v, o, L, q_dim,
+                       attn_prof ? &attn_profs[static_cast<size_t>(task)] : nullptr);
+      };
+      if (use_pool) {
+        thread_pool().parallel_for(ntasks, attn_task);
       } else {
-        const double e = std::exp(z);
-        prob = static_cast<float>(e / (1.0 + e));
+        for (int task = 0; task < ntasks; ++task) attn_task(task);
       }
-      rerank_out->logit_diffs[bi] = diff;
-      rerank_out->scores[bi] = prob;
-    } else if (embed_out) {
-      double nrm = 0.0;
-      for (int h = 0; h < H; ++h)
-        nrm += static_cast<double>(row[static_cast<size_t>(h)]) *
-               static_cast<double>(row[static_cast<size_t>(h)]);
-      nrm = std::sqrt(nrm);
-      const float inv = static_cast<float>(1.0 / std::max(nrm, 1e-12));
-      float* e = embed_out->embeddings.data() + bi * H;
-      for (int h = 0; h < H; ++h) e[h] = row[static_cast<size_t>(h)] * inv;
+      if (attn_prof) {
+        for (const AttnProf& ap : attn_profs) {
+          m->attn_qk_ns += ap.qk_ns;
+          m->attn_softmax_ns += ap.soft_ns;
+          m->attn_pv_ns += ap.pv_ns;
+        }
+      }
+      m->prof_ms[3] += now_ms() - tp;
+
+      // Output projection input, quantized directly into the NPU A BO.
+      int8_t* a_in = input_buffer();
+      if (!a_in) return false;
+      run_rows([&](int r) {
+        quantize_row(s->ctx.data() + static_cast<size_t>(r) * q_dim, q_dim,
+                     a_in + static_cast<size_t>(r) * q_dim,
+                     s->a_scale[static_cast<size_t>(r)]);
+      });
+      if (M > R)
+        std::memset(a_in + static_cast<size_t>(R) * q_dim, 0,
+                    static_cast<size_t>(M - R) * q_dim);
+      bool ok = false;
+      submit_gemm(SH_O, q_dim, H, err, ok);
+      if (!ok) return false;
+      stage = 2;
+      return true;
     }
+    if (stage == 2) {
+      const LayerW& lw = m->layers[static_cast<size_t>(layer)];
+      // Output projection residual + post-attention norm, then gate+up.
+      double tp = now_ms();
+      int8_t* a_in = input_buffer();
+      if (!a_in) return false;
+      run_rows([&](int r) {
+        const float sa = s->a_scale[static_cast<size_t>(r)];
+        const int32_t* acc = cur_c + static_cast<size_t>(r) * H;
+        float* x = s->X.data() + static_cast<size_t>(r) * H;
+        dequant_residual_add(acc, sa, lw.o.scale.data(), H, x);
+        rmsnorm_quant_row(x, H, lw.post_norm_w.data(), cfg.rms_eps,
+                          a_in + static_cast<size_t>(r) * H,
+                          s->a_scale[static_cast<size_t>(r)]);
+      });
+      if (M > R)
+        std::memset(a_in + static_cast<size_t>(R) * H, 0,
+                    static_cast<size_t>(M - R) * H);
+      m->prof_ms[4] += now_ms() - tp;
+      bool ok = false;
+      submit_gemm(SH_GATEUP, H, lw.gateup.N, err, ok);
+      if (!ok) return false;
+      stage = 3;
+      return true;
+    }
+    if (stage == 3) {
+      const LayerW& lw = m->layers[static_cast<size_t>(layer)];
+      // SwiGLU + quantize (parallel over token rows), then down projection.
+      double tp = now_ms();
+      const float* sc_gu = lw.gateup.scale.data();
+      int8_t* a_in = input_buffer();
+      if (!a_in) return false;
+      run_rows([&](int r) {
+        swiglu_quant_row(cur_c + static_cast<size_t>(r) * (2 * F),
+                         s->a_scale[static_cast<size_t>(r)], sc_gu, F,
+                         a_in + static_cast<size_t>(r) * F,
+                         s->a_scale[static_cast<size_t>(r)]);
+      });
+      if (M > R)
+        std::memset(a_in + static_cast<size_t>(R) * F, 0,
+                    static_cast<size_t>(M - R) * F);
+      m->prof_ms[6] += now_ms() - tp;
+      bool ok = false;
+      submit_gemm(SH_DOWN, F, H, err, ok);
+      if (!ok) return false;
+      stage = 4;
+      return true;
+    }
+    if (stage == 4) {
+      const LayerW& lw = m->layers[static_cast<size_t>(layer)];
+      double tp = now_ms();
+      const float* sc_d = lw.down.scale.data();
+      run_rows([&](int r) {
+        dequant_residual_add(cur_c + static_cast<size_t>(r) * H,
+                             s->a_scale[static_cast<size_t>(r)], sc_d, H,
+                             s->X.data() + static_cast<size_t>(r) * H);
+      });
+      m->prof_ms[7] += now_ms() - tp;
+      ++layer;
+      if (layer < NL) {
+        stage = 0;
+        continue;
+      }
+
+      // Final RMSNorm on last token of each sequence; then either L2-normalize
+      // (embedding) or dot with the tied yes/no lm_head rows (reranker).
+      tp = now_ms();
+      for (int b = 0; b < B; ++b) {
+        const int off = offsets[static_cast<size_t>(b)];
+        const int L = lengths[static_cast<size_t>(b)];
+        const float* xlast = s->X.data() + static_cast<size_t>(off + L - 1) * H;
+        rmsnorm_row_to(xlast, H, m->final_norm_w.data(), cfg.rms_eps, m->row.data());
+        const size_t bi = seq_base + static_cast<size_t>(b);
+        if (rerank_out) {
+          __m256 vy = _mm256_setzero_ps();
+          __m256 vn = _mm256_setzero_ps();
+          int h = 0;
+          for (; h + 8 <= H; h += 8) {
+            const __m256 v = _mm256_loadu_ps(m->row.data() + h);
+            vy = _mm256_fmadd_ps(v, _mm256_loadu_ps(m->head_yes.data() + h), vy);
+            vn = _mm256_fmadd_ps(v, _mm256_loadu_ps(m->head_no.data() + h), vn);
+          }
+          float yes = hsum256_ps(vy);
+          float no = hsum256_ps(vn);
+          for (; h < H; ++h) {
+            const float v = m->row[static_cast<size_t>(h)];
+            yes += v * m->head_yes[static_cast<size_t>(h)];
+            no += v * m->head_no[static_cast<size_t>(h)];
+          }
+          const float diff = yes - no;
+          const double z = static_cast<double>(diff);
+          float prob;
+          if (z >= 0.0) {
+            prob = static_cast<float>(1.0 / (1.0 + std::exp(-z)));
+          } else {
+            const double e = std::exp(z);
+            prob = static_cast<float>(e / (1.0 + e));
+          }
+          rerank_out->logit_diffs[bi] = diff;
+          rerank_out->scores[bi] = prob;
+        } else if (embed_out) {
+          __m256 vacc = _mm256_setzero_ps();
+          int h = 0;
+          for (; h + 8 <= H; h += 8) {
+            const __m256 v = _mm256_loadu_ps(m->row.data() + h);
+            vacc = _mm256_fmadd_ps(v, v, vacc);
+          }
+          float nrm2 = hsum256_ps(vacc);
+          for (; h < H; ++h) {
+            const float v = m->row[static_cast<size_t>(h)];
+            nrm2 += v * v;
+          }
+          const double nrm = std::sqrt(static_cast<double>(nrm2));
+          const float inv = static_cast<float>(1.0 / std::max(nrm, 1e-12));
+          float* e = embed_out->embeddings.data() + bi * H;
+          const __m256 vinv = _mm256_set1_ps(inv);
+          h = 0;
+          for (; h + 8 <= H; h += 8) {
+            _mm256_storeu_ps(e + h,
+                             _mm256_mul_ps(_mm256_loadu_ps(m->row.data() + h), vinv));
+          }
+          for (; h < H; ++h) e[h] = m->row[static_cast<size_t>(h)] * inv;
+        }
+      }
+      m->prof_ms[8] += now_ms() - tp;
+      done = true;
+      return true;
+    }
+    err = "internal error: bad group stage";
+    return false;
   }
-  prof_ms[8] += now_ms() - tp;
   return true;
 }
 
-static void print_prof(const Qwen3Core& m) {
-  if (!std::getenv("NPU_RAG_PROFILE")) return;
+bool Qwen3Core::process_all(const std::vector<std::vector<int32_t>>& seqs,
+                            EmbedResult* embed_out, RerankResult* rerank_out,
+                            std::string& err) {
+  struct GroupDesc {
+    size_t i0;
+    size_t i1;
+    int vi;
+  };
+  std::vector<GroupDesc> groups;
+  size_t i = 0;
+  while (i < seqs.size()) {
+    size_t j = i;
+    int R = 0;
+    while (j < seqs.size()) {
+      const int L = static_cast<int>(seqs[j].size());
+      if (R + L > kMaxM) break;
+      R += L;
+      ++j;
+    }
+    int vi = 0;
+    while (vi < kNumVariants - 1 && kMVariants[vi] < R) ++vi;
+    groups.push_back({i, j, vi});
+    i = j;
+  }
+  if (groups.empty()) {
+    err = "internal error: no groups";
+    return false;
+  }
+
+  GroupRunner runners[2];
+  bool active[2] = {false, false};
+  size_t next_group = 0;
+  auto start_on_slot = [&](int slot) -> bool {
+    if (next_group >= groups.size()) {
+      active[slot] = false;
+      return true;
+    }
+    const GroupDesc& g = groups[next_group++];
+    if (!runners[slot].init(this, &scratch[slot], slot, seqs, g.i0, g.i1, g.vi, embed_out,
+                            rerank_out, err))
+      return false;
+    active[slot] = true;
+    if (!runners[slot].advance(err)) return false;
+    return true;
+  };
+  auto drain_pending = [&]() {
+    for (int sl = 0; sl < 2; ++sl) {
+      if (active[sl] && runners[sl].pending) {
+        const int32_t* v = nullptr;
+        double nms = 0.0;
+        std::string ignored;
+        npu->wait_async(sl, &v, &nms, ignored);
+        runners[sl].pending = false;
+      }
+    }
+  };
+
+  // Fill both slots with the first independent M-groups. Subsequent groups
+  // reuse a slot as soon as its previous group finishes.
+  for (int sl = 0; sl < 2; ++sl) {
+    if (!start_on_slot(sl)) {
+      drain_pending();
+      return false;
+    }
+  }
+  int turn = 0;
+  while (active[0] || active[1]) {
+    const int slot = active[turn] ? turn : (turn ^ 1);
+    if (!runners[slot].wait_pending(err)) {
+      drain_pending();
+      return false;
+    }
+    if (!runners[slot].advance(err)) {
+      drain_pending();
+      return false;
+    }
+    if (runners[slot].done) {
+      active[slot] = false;
+      if (next_group < groups.size() && !start_on_slot(slot)) {
+        drain_pending();
+        return false;
+      }
+    }
+    turn = slot ^ 1;
+  }
+  return true;
+}
+
+static void print_prof(Qwen3Core& m) {
+  if (!m.prof_enabled) return;
+  const double qk_ms = m.attn_qk_ns / 1e6;
+  const double soft_ms = m.attn_softmax_ns / 1e6;
+  const double pv_ms = m.attn_pv_ns / 1e6;
+  m.attn_qk_ns = 0;
+  m.attn_softmax_ns = 0;
+  m.attn_pv_ns = 0;
   std::fprintf(stderr,
                "[prof] embed=%.1f pre=%.1f deq=%.1f attn=%.1f opost=%.1f swiglu=%.1f "
-               "down=%.1f final=%.1f\n",
+               "down=%.1f final=%.1f attn_qk=%.1f attn_soft=%.1f attn_pv=%.1f\n",
                m.prof_ms[0], m.prof_ms[1], m.prof_ms[2], m.prof_ms[3], m.prof_ms[4],
-               m.prof_ms[6], m.prof_ms[7], m.prof_ms[8]);
+               m.prof_ms[6], m.prof_ms[7], m.prof_ms[8], qk_ms, soft_ms, pv_ms);
   std::fflush(stderr);
 }
 
@@ -1410,21 +1725,7 @@ bool Qwen3Model::embed(const std::vector<std::vector<int32_t>>& inputs, EmbedRes
   out.dim = m.cfg.hidden;
   out.embeddings.assign(inputs.size() * static_cast<size_t>(m.cfg.hidden), 0.0f);
 
-  size_t i = 0;
-  while (i < inputs.size()) {
-    size_t j = i;
-    int R = 0;
-    while (j < inputs.size()) {
-      const int L = static_cast<int>(inputs[j].size());
-      if (R + L > kMaxM) break;
-      R += L;
-      ++j;
-    }
-    int vi = 0;
-    while (vi < kNumVariants - 1 && kMVariants[vi] < R) ++vi;
-    if (!m.process_group(inputs, i, j, vi, &out, nullptr, err)) return false;
-    i = j;
-  }
+  if (!m.process_all(inputs, &out, nullptr, err)) return false;
 
   out.total_ms = now_ms() - t0;
   out.npu_ms = m.npu_acc_ms;
@@ -1551,21 +1852,7 @@ bool Qwen3RerankerModel::rerank(const std::vector<std::vector<int32_t>>& inputs,
   out.scores.assign(inputs.size(), 0.0f);
   out.logit_diffs.assign(inputs.size(), 0.0f);
 
-  size_t i = 0;
-  while (i < inputs.size()) {
-    size_t j = i;
-    int R = 0;
-    while (j < inputs.size()) {
-      const int L = static_cast<int>(inputs[j].size());
-      if (R + L > kMaxM) break;
-      R += L;
-      ++j;
-    }
-    int vi = 0;
-    while (vi < kNumVariants - 1 && kMVariants[vi] < R) ++vi;
-    if (!m.process_group(inputs, i, j, vi, nullptr, &out, err)) return false;
-    i = j;
-  }
+  if (!m.process_all(inputs, nullptr, &out, err)) return false;
 
   out.total_ms = now_ms() - t0;
   out.npu_ms = m.npu_acc_ms;

@@ -91,6 +91,26 @@ if(MSVC)
 endif()
 copy_xrt_runtime(unified_bench)
 
+# Async double-slot BO overlap probe (host epilogue of slot A vs NPU slot B).
+add_executable(async_probe
+    tools/async_probe.cpp
+    src/npu_ctx.cpp
+)
+target_include_directories(async_probe PRIVATE
+    src
+    ${XRT_ROOT}/include
+)
+target_link_libraries(async_probe PRIVATE
+    ${XRT_ROOT}/lib/xrt_coreutil.lib
+    ws2_32
+)
+target_compile_definitions(async_probe PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+    target_compile_options(async_probe PRIVATE /utf-8 /arch:AVX2)
+endif()
+copy_xrt_runtime(async_probe)
+
 # npu-encoder daemon (Phase 2.2/2.3): e5-small and Qwen3-Embedding-0.6B forward
 # on NPU + HTTP API (model auto-detected from config.json model_type).
 # Uses engine-local single-hw_context XRT driver (src/npu_ctx.cpp): the unified

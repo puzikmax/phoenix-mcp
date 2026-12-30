@@ -72,11 +72,17 @@
   несовместимые model/dim/версия sidecar отсекаются preflight-проверкой (workspace остаётся
   в BM25 с `note:`), невалидные/непроиндексированные/дублирующие пути пропускаются с
   `note:`; 94 теста OK.
+- **Этап 2.18 готов** — SmoothQuant-сглаживание активаций Qwen3: офлайн-калибровка
+  `calibrate_qwen3.py` пишет компактный BF16 `smoothquant.bin` (401 440 Б на модель), движок
+  опционально подхватывает его при старте (веса `W×s`, активации `×1/s` в RMSNorm/SwiGLU/
+  attention-output); ABI кернела, число/размер weight BO и время NPU не меняются,
+  `/health` показывает `smoothquant`. `verify_qwen3.py` PASS (min cosine 0.968→0.992),
+  `verify_reranker.py` PASS (max |Δlogit| 1.05→0.87, corr 0.9987); 96 тестов OK.
 - **Самодостаточность:** движок собирается и работает без соседнего репозитория `../npu`
   (XRT-заголовки/библиотека/DLL и рантайм `npu_xdna_bridge` вендорены в `engine/third_party/`).
-- Все подэтапы 2.1–2.17 закрыты; дальнейшие идеи (C++-оптимизация attention/AVX-512,
-  SmoothQuant-подобное сглаживание активаций, длинный контекст >512, NPU-attention,
-  live-reindex для чужих workspace) — вне текущего объёма (см. [PLAN.md](PLAN.md)).
+- Все подэтапы 2.1–2.18 закрыты; дальнейшие идеи (C++-оптимизация attention/AVX-512,
+  длинный контекст >512, NPU-attention, live-reindex для чужих workspace) — вне текущего
+  объёма (см. [PLAN.md](PLAN.md)).
 
 ## Структура
 
@@ -103,7 +109,7 @@ phoenix-mcp/
     src/embed.{h,cpp}          # выбор модели по config.json model_type (bert/qwen3)
     src/npu_ctx.{h,cpp}        # XRT-драйвер: один hw_context, 12 instr BO, 6-арг. ABI
     src/e5.{h,cpp}             # e5-small forward (хост-часть + NPU GEMM)
-    src/qwen3.{h,cpp}          # Qwen3Core (embed+rerank), AVX2/ThreadPool host, RMSNorm/RoPE/GQA/SwiGLU
+    src/qwen3.{h,cpp}          # Qwen3Core (embed+rerank), AVX2/ThreadPool host, RMSNorm/RoPE/GQA/SwiGLU, SmoothQuant
     src/search.{h,cpp}         # POST /search: mmap sidecar + AVX2+F16C cosine top-k
     src/main.cpp               # демон npu-encoder: /health /embed /search /rerank /shutdown
     src/http.{h,cpp}, json.*, safetensors.*
@@ -120,6 +126,7 @@ phoenix-mcp/
     tools/verify_qwen3.py      # сверка Qwen3-Embedding-0.6B с fp32-эталоном
     tools/bench_qwen3_http.py  # латентность Qwen3 /embed по HTTP (median/p90)
     tools/qwen3_reference.py   # numpy fp32-эталон Qwen3-Embedding-0.6B
+    tools/calibrate_qwen3.py   # офлайн SmoothQuant-калибровка -> smoothquant.bin (BF16)
     tools/verify_search.py     # сверка POST /search с numpy fp32 (порядок/score/ошибки) + латентность
     tools/verify_reranker.py   # сверка POST /rerank (Qwen3-Reranker) с numpy fp32-эталоном
     tools/qwen3_reranker_reference.py # numpy fp32-эталон реранкера (без torch)
@@ -247,7 +254,7 @@ Invoke-RestMethod -Method Post http://127.0.0.1:17653/shutdown
 | `--port N` | `17653` (env `NPU_RAG_ENGINE_PORT`) | порт; MCP-клиент должен указывать тот же порт в `NPU_RAG_ENGINE_URL` |
 | `--help`, `-h` | — | краткая справка |
 
-Важно: у самого демона модель по умолчанию — **e5-small**, а MCP при автозапуске всегда передаёт явные `--model-dir` (из `NPU_RAG_EMBED_MODEL`, по умолчанию Qwen3-Embedding-0.6B), `--kernels-dir`, `--host`, `--port`, а также `--reranker-dir` (если реранкер включён и каталог есть) или `--no-reranker`. Автозапуск работает без окна консоли; stdout/stderr демона пишутся в `%LOCALAPPDATA%\npu-rag\engine.log` (или `NPU_RAG_HOME\engine.log`). Запуск вручную через `Start-Process` открывает окно консоли — это нормально; останавливать демон нужно через `POST /shutdown` (закрытие окна во время запроса прерывает его). При ручном запуске на порту 17653 не держите параллельно другой `npu-encoder`: занятый порт даёт `FAILED to listen`. `/health` при e5-small: `weight_bos=48, weight_bytes=21233664`; при Qwen3-Embedding: `dim=1024, layers=28, weight_bos=112, weight_bytes=440401920`; с реранкером добавляется блок `reranker` и `npu_contexts=1` (Qwen3) или `2` (e5).
+Важно: у самого демона модель по умолчанию — **e5-small**, а MCP при автозапуске всегда передаёт явные `--model-dir` (из `NPU_RAG_EMBED_MODEL`, по умолчанию Qwen3-Embedding-0.6B), `--kernels-dir`, `--host`, `--port`, а также `--reranker-dir` (если реранкер включён и каталог есть) или `--no-reranker`. Автозапуск работает без окна консоли; stdout/stderr демона пишутся в `%LOCALAPPDATA%\npu-rag\engine.log` (или `NPU_RAG_HOME\engine.log`). Запуск вручную через `Start-Process` открывает окно консоли — это нормально; останавливать демон нужно через `POST /shutdown` (закрытие окна во время запроса прерывает его). При ручном запуске на порту 17653 не держите параллельно другой `npu-encoder`: занятый порт даёт `FAILED to listen`. `/health` при e5-small: `weight_bos=48, weight_bytes=21233664`; при Qwen3-Embedding: `dim=1024, layers=28, weight_bos=112, weight_bytes=440401920, smoothquant=true|false` (наличие/загрузка `smoothquant.bin`, отсутствие файла — прежнее поведение); с реранкером добавляется блок `reranker` (тоже с `smoothquant`) и `npu_contexts=1` (Qwen3) или `2` (e5).
 
 ### Монитор статистики в трее
 
@@ -355,6 +362,17 @@ python tools\opencode_monitor.pyw --once
   bucket-настройки), реранж идёт батчами с ранним выходом при уверенном top-1, а пары
   длиной 257..288 токенов мягко усекаются по телу документа до 256, чтобы две пары
   упаковались в один M=512-проход (суффикс ассистента/голова скоринга не трогаются).
+- **SmoothQuant Qwen3 (этап 2.18):** движок опционально читает
+  `<model-dir>/smoothquant.bin` (magic `NPUSQ1\0\0`, little-endian header `version/layers/
+  hidden/q_dim/ffn/resv`, далее BF16-векторы `qkv[hidden]`, `o[q_dim]`, `gateup[hidden]`,
+  `down[ffn]` на слой; 401 440 Б для 28 слоёв). Веса квантуются после умножения колонок на
+  `s_j`, обратные `1/s_j` вшиваются в RMSNorm-веса QKV/gate-up и применяются к `ctx` перед
+  O-проекцией и к SwiGLU перед down-проекцией; веса/активации остаются per-channel/per-row
+  int8, ABI/BO/скорость NPU не меняются. `/health` отдаёт `smoothquant: true|false` для
+  эмбеддинга и реранкера; файл необязателен и при отсутствии даёт прежний режим. Калибровка
+  (numpy+tokenizers, `fastflow`):
+  `python engine\tools\calibrate_qwen3.py --model-dir models\Qwen3-Embedding-0.6B --max-tokens 4096 --max-len 256 --batch-tokens 512`
+  и аналогично для `Qwen3-Reranker-0.6B` (`--max-len 512`).
 - Токенизация и префиксы — на стороне Python (`fastflow` + `tokenizers`): e5 —
   `query: `/`passage: `; Qwen3 — query-инструкция из
   `config_sentence_transformers.json` (`"Instruct: Given a web search query, retrieve relevant
@@ -561,6 +579,7 @@ engine\build\win\Release\gemm_bench.exe `
 | `bench_e5_http.py`, `bench_qwen3_http.py` | `--url` (17653 / 17654), `--iters` (20), `--warmup` (3), `--model-dir` | медиана/p90 `/embed` по формам и батчам |
 | `bench_rerank_http.py` | `--url` (17654), `--iters` (3), `--warmup` (1) | медиана/p90 `/rerank` (пары 128..512 токенов, до 20×512) |
 | `bench_mcp_long_chunks.py` | `--model` (`e5-small`), `--url` (17653), `--chunks` (16) | пропускная способность бэкфилла на 512-токенных чанках |
+| `calibrate_qwen3.py` | `--model-dir` (обязателен), `--output`, `--kind` (`auto`\|`embed`\|`rerank`), `--max-tokens` (2048), `--max-len` (256), `--batch-tokens` (512), `--queries` (8), `--alpha` (0.5), `--clamp-ratio` (100) | офлайн SmoothQuant-калибровка на чанках репозитория → `<model-dir>/smoothquant.bin` |
 | `unified_bench.exe` | `--preset` (`e5`\|`qwen3`, по умолчанию `e5`), `--kernels-dir` (`engine/build/kernels`), `--mode` (0..11), `--iters` (30), `--warmup` (3), `--seed` (42), `--no-verify`, `--verify-only`, `--no-switch` | strict verify всех/одного режимов (`ones`+`full`) и замеры kernel-only/e2e + switch cost |
 | `gemm_bench.exe` | `--xclbin`, `--inst`, `--m`, `--k`, `--n`, `--tile`, `--iters`, `--warmup`, `--seed`, `--scale-mode` (`ones`\|`small`\|`full`), `--no-verify` | verify + замер одной standalone-формы через `npu_xdna_bridge` |
 
@@ -571,7 +590,7 @@ cd <repo>
 & "$HOME\fastflow\Scripts\python.exe" -m unittest discover -s tests -v
 ```
 
-94 теста:
+96 тестов:
 - `tests/test_chunker.py` — нормализация/чанкинг, иерархия символов (Python/indentation,
   C/C++/Allman/operator, JS/TS, Rust, Markdown, многострочные сигнатуры/вызовы, списки
   символов через ` | `), границы блоков;
@@ -588,6 +607,8 @@ cd <repo>
 - `tests/test_multi_workspace.py` — namespaced RRF, лексический merge, path-фильтр и notes,
   общий RRF+один реранк, preflight model/version mismatch, MCP `extra_workspaces`
   (дубликаты/текущий/нет индекса/лимит/валидация);
+- `tests/test_smoothquant.py` — формат `smoothquant.bin` (magic/header/размер/порядок
+  BF16-векторов) и roundtrip BF16 (пропускается без numpy);
 - `tests/test_mcp_smoke.py` — smoke MCP-процесса over stdio (initialize → tools/list →
   rag_status/rag_index/rag_search → не-ASCII на cp1251-консоли → ошибки инструментов,
   включая валидацию `extra_workspaces`; с `NPU_RAG_EMBED=0`, чтобы не поднимать реальный демон).
@@ -621,12 +642,12 @@ cd <repo>
   20 пар (было ~2.25 с), attention — крупнейшая host-фаза (~0.83 с). Профилирование —
   `NPU_RAG_PROFILE=1`.
 - Точность Qwen3 ограничена int8-квантизацией активаций per-row (веса per-channel почти не
-  теряют): embedding cosine 0.969–0.990, top-1 совпадает; reranker max |Δlogit| 1.02,
-  корреляция 0.995, порядок пар и top-1 совпали (в MCP 5/5 запросов дали ожидаемый top-1).
-  Небольшой рост Δ относительно 2.5 (0.77) — переассоциация fp32 в быстрых exp/SiLU перед
-  per-row int8-квантованием, ранжирование сохранено.
-  При необходимости точность можно поднять сглаживанием активаций (SmoothQuant-подобным)
-  без смены ABI кернела.
+  теряют). Без калибровки: embedding cosine 0.968, top-1 совпадает; reranker max |Δlogit|
+  1.05, корреляция 0.9975, порядок пар и top-1 совпали. С SmoothQuant (этап 2.18,
+  `smoothquant.bin` в каталоге модели): embedding min cosine 0.992 (top-1 4/4), reranker
+  max |Δlogit| 0.87, корреляция 0.9987, порядок пар и top-1 совпали. Файл необязателен:
+  без него движок работает в прежнем режиме; при замене весов модели калибровку нужно
+  перегенерировать (`calibrate_qwen3.py`).
 - Длина последовательности ограничена 512 токенами (`max_pos=512`, M-варианты 64/256/512)
   для обеих моделей и реранкера; модель Qwen3 поддерживает 32k, но для этого понадобятся
   дополнительные M-варианты/чанкинг. Длинные пары реранкера усекаются до

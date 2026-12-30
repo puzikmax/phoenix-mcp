@@ -91,6 +91,15 @@ struct LayerW {
   LinearW qkv, o, gateup, down;
   NpuWeightHandle npu[kNumShapes];
   std::vector<float> in_norm_w, post_norm_w, q_norm_w, k_norm_w;
+  // SmoothQuant inverse scales for projection inputs that are not RMSNorm
+  // outputs (empty when calibration scales are not loaded). The QKV and
+  // gate/up inverse scales are folded into in_norm_w / post_norm_w at load.
+  std::vector<float> o_inv_scale, down_inv_scale;
+};
+
+// Per-layer SmoothQuant per-input-channel scales loaded from smoothquant.bin.
+struct SmoothLayer {
+  std::vector<float> qkv, o, gateup, down;
 };
 
 LinearW& linear_for(LayerW& lw, int shape) {
@@ -233,6 +242,16 @@ void quantize_row_with_amax(const float* row, int K, float amax, int8_t* out, fl
   }
 }
 
+void scale_row_inplace(float* row, const float* col_scale, int K) {
+  int i = 0;
+  for (; i + 8 <= K; i += 8) {
+    const __m256 x = _mm256_loadu_ps(row + i);
+    const __m256 s = _mm256_loadu_ps(col_scale + i);
+    _mm256_storeu_ps(row + i, _mm256_mul_ps(x, s));
+  }
+  for (; i < K; ++i) row[i] *= col_scale[i];
+}
+
 void quantize_row(const float* row, int K, int8_t* out, float& scale) {
   const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
   __m256 vmax = _mm256_setzero_ps();
@@ -285,9 +304,10 @@ void rmsnorm_quant_row(const float* x, int dim, const float* w, float eps, int8_
   quantize_row(tmp, dim, out, scale);
 }
 
-// Gate/up dequant + SwiGLU + int8 quantization for one token row.
-void swiglu_quant_row(const int32_t* acc, float sa, const float* sc, int F, int8_t* out,
-                      float& scale) {
+// Gate/up dequant + SwiGLU + optional SmoothQuant inverse scaling + int8
+// quantization for one token row.
+void swiglu_quant_row(const int32_t* acc, float sa, const float* sc, int F,
+                      const float* inv_scale, int8_t* out, float& scale) {
   alignas(32) float row[kFfnDim];
   const __m256 vsa = _mm256_set1_ps(sa);
   const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
@@ -308,7 +328,8 @@ void swiglu_quant_row(const int32_t* acc, float sa, const float* sc, int F, int8
     const __m256 denom = _mm256_add_ps(one, e);
     const __m256 ge0 = _mm256_cmp_ps(g, zero, _CMP_GE_OQ);
     const __m256 numer = _mm256_blendv_ps(_mm256_mul_ps(g, e), g, ge0);
-    const __m256 y = _mm256_mul_ps(_mm256_div_ps(numer, denom), u);
+    __m256 y = _mm256_mul_ps(_mm256_div_ps(numer, denom), u);
+    if (inv_scale) y = _mm256_mul_ps(y, _mm256_loadu_ps(inv_scale + n));
     _mm256_store_ps(row + n, y);
     vmax = _mm256_max_ps(vmax, _mm256_and_ps(y, absmask));
   }
@@ -316,7 +337,8 @@ void swiglu_quant_row(const int32_t* acc, float sa, const float* sc, int F, int8
   for (; n < F; ++n) {
     const float gate = static_cast<float>(acc[n]) * sa * sc[n];
     const float up = static_cast<float>(acc[F + n]) * sa * sc[F + n];
-    const float y = silu(gate) * up;
+    float y = silu(gate) * up;
+    if (inv_scale) y *= inv_scale[n];
     row[n] = y;
     const float a = std::fabs(y);
     if (a > amax) amax = a;
@@ -324,11 +346,13 @@ void swiglu_quant_row(const int32_t* acc, float sa, const float* sc, int F, int8
   quantize_row_with_amax(row, F, amax, out, scale);
 }
 
-// Decodes a BF16/F32 tensor row-major into fp32 `tmp`, then quantizes per row.
-void quantize_rows(const void* src, const std::string& dtype, int rows, int cols, int8_t* out,
-                   float* scale) {
+// Decodes a BF16/F32 tensor row-major into fp32 `tmp`, optionally multiplies
+// each input column by SmoothQuant scale `col_scale[j]`, then quantizes per
+// output row.
+void quantize_rows(const void* src, const std::string& dtype, int rows, int cols,
+                   const float* col_scale, int8_t* out, float* scale) {
   std::vector<float> tmp;
-  if (dtype == "F32") {
+  if (dtype == "F32" && !col_scale) {
     const float* p = static_cast<const float*>(src);
     for (int r = 0; r < rows; ++r)
       quantize_row(p + static_cast<size_t>(r) * cols, cols,
@@ -338,8 +362,15 @@ void quantize_rows(const void* src, const std::string& dtype, int rows, int cols
   tmp.resize(static_cast<size_t>(cols));
   const uint16_t* p = static_cast<const uint16_t*>(src);
   for (int r = 0; r < rows; ++r) {
-    const uint16_t* row = p + static_cast<size_t>(r) * cols;
-    bf16_row_to_f32(row, cols, tmp.data());
+    if (dtype == "F32") {
+      std::memcpy(tmp.data(),
+                  static_cast<const float*>(src) + static_cast<size_t>(r) * cols,
+                  static_cast<size_t>(cols) * sizeof(float));
+    } else {
+      const uint16_t* row = p + static_cast<size_t>(r) * cols;
+      bf16_row_to_f32(row, cols, tmp.data());
+    }
+    if (col_scale) scale_row_inplace(tmp.data(), col_scale, cols);
     quantize_row(tmp.data(), cols, out + static_cast<size_t>(r) * cols, scale[r]);
   }
 }
@@ -607,8 +638,11 @@ inline void online_pv_update(const float* v, const float* const w[4], const floa
 // Processes query rows in blocks of 4 and keys online in blocks of kAttnBk:
 // QK scores, softmax rescaling (m/l) and the V weighted sum are fused per key
 // block, so no full [4][L] score matrix is materialized or re-read.
+// `out_scale` (optional, [128]) multiplies the normalized head output in place
+// (SmoothQuant inverse scale for the following output projection).
 void attention_head(const float* q, const float* k, const float* v, float* out, int L,
-                    int out_stride, AttnProf* prof = nullptr) {
+                    int out_stride, AttnProf* prof = nullptr,
+                    const float* out_scale = nullptr) {
   const float scale = 1.0f / std::sqrt(128.0f);
   alignas(32) float scores[4 * kAttnBk];
   float* srow[4] = {scores, scores + kAttnBk, scores + 2 * kAttnBk,
@@ -720,8 +754,16 @@ void attention_head(const float* q, const float* k, const float* v, float* out, 
       const __m256 vinv = _mm256_set1_ps(inv);
       const float* oo = o_acc + a * 128;
       float* dst = out + static_cast<size_t>(i0 + a) * out_stride;
-      for (int d = 0; d < 128; d += 8) {
-        _mm256_storeu_ps(dst + d, _mm256_mul_ps(_mm256_load_ps(oo + d), vinv));
+      if (out_scale) {
+        for (int d = 0; d < 128; d += 8) {
+          __m256 x = _mm256_mul_ps(_mm256_load_ps(oo + d), vinv);
+          x = _mm256_mul_ps(x, _mm256_loadu_ps(out_scale + d));
+          _mm256_storeu_ps(dst + d, x);
+        }
+      } else {
+        for (int d = 0; d < 128; d += 8) {
+          _mm256_storeu_ps(dst + d, _mm256_mul_ps(_mm256_load_ps(oo + d), vinv));
+        }
       }
     }
   }
@@ -779,10 +821,11 @@ bool read_f32_vec(const st::File& f, const std::string& name, int n, std::vector
 }
 
 bool quantize_tensor_into(const st::File& f, const std::string& name, int rows, int cols,
-                          int8_t* out, float* scale, std::string& err) {
+                          const float* col_scale, int8_t* out, float* scale,
+                          std::string& err) {
   const st::TensorInfo* t = tensor_checked(f, name, {rows, cols}, err);
   if (!t) return false;
-  quantize_rows(f.data(*t), t->dtype, rows, cols, out, scale);
+  quantize_rows(f.data(*t), t->dtype, rows, cols, col_scale, out, scale);
   return true;
 }
 
@@ -825,6 +868,8 @@ struct Qwen3Core {
   std::vector<float> head_yes, head_no;  // reranker scoring rows (fp32)
   std::vector<float> final_norm_w;
   std::vector<LayerW> layers;
+  std::vector<SmoothLayer> smooth_layers;
+  bool smoothquant = false;
 
   std::unique_ptr<NpuUnifiedCtx> owned_npu;
   NpuUnifiedCtx* npu = nullptr;
@@ -883,6 +928,7 @@ struct Qwen3Core {
   };
 
   bool load_config(std::string& err);
+  bool load_smoothquant(std::string& err);
   bool load_host(std::string& err);
   bool create_npu(const std::string& kdir, NpuUnifiedCtx* shared_ctx, std::string& err);
   void destroy_npu();
@@ -955,9 +1001,83 @@ bool Qwen3Core::load_config(std::string& err) {
   return true;
 }
 
+bool Qwen3Core::load_smoothquant(std::string& err) {
+  smoothquant = false;
+  smooth_layers.clear();
+  std::ifstream f(model_dir + "/smoothquant.bin", std::ios::binary);
+  if (!f) return true;  // optional calibration file
+  std::vector<unsigned char> data((std::istreambuf_iterator<char>(f)),
+                                  std::istreambuf_iterator<char>());
+  const int q_dim = cfg.heads * cfg.head_dim;
+  const size_t per_layer = static_cast<size_t>(cfg.hidden) * 2 +
+                           static_cast<size_t>(q_dim) + static_cast<size_t>(cfg.ffn);
+  const size_t expected = 32 + static_cast<size_t>(cfg.layers) * per_layer * 2;
+  if (data.size() < 32) {
+    err = "smoothquant.bin: file too small";
+    return false;
+  }
+  static const unsigned char kMagic[8] = {'N', 'P', 'U', 'S', 'Q', '1', 0, 0};
+  if (std::memcmp(data.data(), kMagic, 8) != 0) {
+    err = "smoothquant.bin: bad magic";
+    return false;
+  }
+  auto u32 = [&](size_t off) -> uint32_t {
+    return static_cast<uint32_t>(data[off]) |
+           (static_cast<uint32_t>(data[off + 1]) << 8) |
+           (static_cast<uint32_t>(data[off + 2]) << 16) |
+           (static_cast<uint32_t>(data[off + 3]) << 24);
+  };
+  auto u16 = [&](size_t off) -> uint16_t {
+    return static_cast<uint16_t>(data[off]) |
+           (static_cast<uint16_t>(data[off + 1]) << 8);
+  };
+  const uint32_t version = u32(8);
+  const uint32_t layers_n = u32(12);
+  const uint32_t hidden = u32(16);
+  const uint32_t q_dim_hdr = u32(20);
+  const uint32_t ffn = u32(24);
+  if (version != 1 || layers_n != static_cast<uint32_t>(cfg.layers) ||
+      hidden != static_cast<uint32_t>(cfg.hidden) || q_dim_hdr != static_cast<uint32_t>(q_dim) ||
+      ffn != static_cast<uint32_t>(cfg.ffn)) {
+    err = "smoothquant.bin: header does not match model config";
+    return false;
+  }
+  if (data.size() != expected) {
+    err = "smoothquant.bin: size mismatch (" + std::to_string(data.size()) + " != " +
+          std::to_string(expected) + ")";
+    return false;
+  }
+  smooth_layers.resize(static_cast<size_t>(cfg.layers));
+  size_t off = 32;
+  bool valid = true;
+  auto read_vec = [&](size_t n, std::vector<float>& dst) {
+    dst.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+      const float v = bf16_to_f32(u16(off));
+      off += 2;
+      if (!std::isfinite(v) || v <= 1e-6f || v > 1e6f) valid = false;
+      dst[i] = v;
+    }
+  };
+  for (uint32_t l = 0; l < layers_n; ++l) {
+    SmoothLayer& sq = smooth_layers[static_cast<size_t>(l)];
+    read_vec(static_cast<size_t>(cfg.hidden), sq.qkv);
+    read_vec(static_cast<size_t>(q_dim), sq.o);
+    read_vec(static_cast<size_t>(cfg.hidden), sq.gateup);
+    read_vec(static_cast<size_t>(cfg.ffn), sq.down);
+  }
+  if (!valid) {
+    err = "smoothquant.bin: scales must be finite and positive";
+    return false;
+  }
+  smoothquant = true;
+  return true;
+}
+
 bool Qwen3Core::load_host(std::string& err) {
   const int H = cfg.hidden, F = cfg.ffn, D = cfg.head_dim;
   const int q_dim = cfg.heads * D, kv_dim = cfg.kv_heads * D;
+  if (!load_smoothquant(err)) return false;
   if (!st.open(model_dir + "/model.safetensors", err)) return false;
 
   // Embedding checkpoints use bare keys ("layers.0..."), while the reranker
@@ -1000,6 +1120,11 @@ bool Qwen3Core::load_host(std::string& err) {
   layers.resize(static_cast<size_t>(cfg.layers));
   for (int l = 0; l < cfg.layers; ++l) {
     LayerW& lw = layers[static_cast<size_t>(l)];
+    const SmoothLayer* sq = smoothquant ? &smooth_layers[static_cast<size_t>(l)] : nullptr;
+    const float* qkv_s = sq ? sq->qkv.data() : nullptr;
+    const float* o_s = sq ? sq->o.data() : nullptr;
+    const float* gateup_s = sq ? sq->gateup.data() : nullptr;
+    const float* down_s = sq ? sq->down.data() : nullptr;
     const std::string p = tensor_pfx + "layers." + std::to_string(l) + ".";
     const std::string ap = p + "self_attn.";
     const std::string mp = p + "mlp.";
@@ -1011,17 +1136,17 @@ bool Qwen3Core::load_host(std::string& err) {
       lw.qkv.q.resize(static_cast<size_t>(lw.qkv.N) * H);
       lw.qkv.scale.resize(static_cast<size_t>(lw.qkv.N));
       int row = 0;
-      if (!quantize_tensor_into(st, ap + "q_proj.weight", q_dim, H,
+      if (!quantize_tensor_into(st, ap + "q_proj.weight", q_dim, H, qkv_s,
                                 lw.qkv.q.data() + static_cast<size_t>(row) * H,
                                 lw.qkv.scale.data() + row, err))
         return false;
       row += q_dim;
-      if (!quantize_tensor_into(st, ap + "k_proj.weight", kv_dim, H,
+      if (!quantize_tensor_into(st, ap + "k_proj.weight", kv_dim, H, qkv_s,
                                 lw.qkv.q.data() + static_cast<size_t>(row) * H,
                                 lw.qkv.scale.data() + row, err))
         return false;
       row += kv_dim;
-      if (!quantize_tensor_into(st, ap + "v_proj.weight", kv_dim, H,
+      if (!quantize_tensor_into(st, ap + "v_proj.weight", kv_dim, H, qkv_s,
                                 lw.qkv.q.data() + static_cast<size_t>(row) * H,
                                 lw.qkv.scale.data() + row, err))
         return false;
@@ -1033,7 +1158,7 @@ bool Qwen3Core::load_host(std::string& err) {
       lw.o.N = H;
       lw.o.q.resize(static_cast<size_t>(H) * q_dim);
       lw.o.scale.resize(static_cast<size_t>(H));
-      if (!quantize_tensor_into(st, ap + "o_proj.weight", H, q_dim, lw.o.q.data(),
+      if (!quantize_tensor_into(st, ap + "o_proj.weight", H, q_dim, o_s, lw.o.q.data(),
                                 lw.o.scale.data(), err))
         return false;
     }
@@ -1044,10 +1169,10 @@ bool Qwen3Core::load_host(std::string& err) {
       lw.gateup.N = 2 * F;
       lw.gateup.q.resize(static_cast<size_t>(2 * F) * H);
       lw.gateup.scale.resize(static_cast<size_t>(2 * F));
-      if (!quantize_tensor_into(st, mp + "gate_proj.weight", F, H, lw.gateup.q.data(),
-                                lw.gateup.scale.data(), err))
+      if (!quantize_tensor_into(st, mp + "gate_proj.weight", F, H, gateup_s,
+                                lw.gateup.q.data(), lw.gateup.scale.data(), err))
         return false;
-      if (!quantize_tensor_into(st, mp + "up_proj.weight", F, H,
+      if (!quantize_tensor_into(st, mp + "up_proj.weight", F, H, gateup_s,
                                 lw.gateup.q.data() + static_cast<size_t>(F) * H,
                                 lw.gateup.scale.data() + F, err))
         return false;
@@ -1059,7 +1184,7 @@ bool Qwen3Core::load_host(std::string& err) {
       lw.down.N = H;
       lw.down.q.resize(static_cast<size_t>(H) * F);
       lw.down.scale.resize(static_cast<size_t>(H));
-      if (!quantize_tensor_into(st, mp + "down_proj.weight", H, F, lw.down.q.data(),
+      if (!quantize_tensor_into(st, mp + "down_proj.weight", H, F, down_s, lw.down.q.data(),
                                 lw.down.scale.data(), err))
         return false;
     }
@@ -1069,7 +1194,26 @@ bool Qwen3Core::load_host(std::string& err) {
       return false;
     if (!read_f32_vec(st, ap + "q_norm.weight", D, lw.q_norm_w, err)) return false;
     if (!read_f32_vec(st, ap + "k_norm.weight", D, lw.k_norm_w, err)) return false;
+
+    if (sq) {
+      // X' = X / s is folded into the RMSNorm weights for the QKV and
+      // gate/up projections; o and down inverse scales are applied to the
+      // activations before their per-row int8 quantization.
+      auto inverse = [](const std::vector<float>& s, std::vector<float>& inv) {
+        inv.resize(s.size());
+        for (size_t i = 0; i < s.size(); ++i) inv[i] = 1.0f / s[i];
+      };
+      std::vector<float> inv;
+      inverse(sq->qkv, inv);
+      for (size_t i = 0; i < inv.size(); ++i) lw.in_norm_w[i] *= inv[i];
+      inverse(sq->gateup, inv);
+      for (size_t i = 0; i < inv.size(); ++i) lw.post_norm_w[i] *= inv[i];
+      inverse(sq->o, lw.o_inv_scale);
+      inverse(sq->down, lw.down_inv_scale);
+    }
   }
+  smooth_layers.clear();
+  smooth_layers.shrink_to_fit();
 
   // Precompute RoPE cos/sin tables (theta=1e6, rotate-half).
   const int half = D / 2;
@@ -1340,6 +1484,7 @@ bool Qwen3Core::GroupRunner::advance(std::string& err) {
       const bool attn_prof = m->prof_enabled;
       std::vector<AttnProf> attn_profs;
       if (attn_prof) attn_profs.resize(static_cast<size_t>(ntasks));
+      const float* o_inv = lw.o_inv_scale.empty() ? nullptr : lw.o_inv_scale.data();
       auto attn_task = [&](int task) {
         const int b = task / cfg.heads;
         const int h = task % cfg.heads;
@@ -1351,7 +1496,8 @@ bool Qwen3Core::GroupRunner::advance(std::string& err) {
         const float* v = s->V.data() + (static_cast<size_t>(kh) * kMaxM + off) * D;
         float* o = s->ctx.data() + static_cast<size_t>(off) * q_dim + h * D;
         attention_head(q, k, v, o, L, q_dim,
-                       attn_prof ? &attn_profs[static_cast<size_t>(task)] : nullptr);
+                       attn_prof ? &attn_profs[static_cast<size_t>(task)] : nullptr,
+                       o_inv ? o_inv + h * D : nullptr);
       };
       if (use_pool) {
         thread_pool().parallel_for(ntasks, attn_task);
@@ -1367,7 +1513,8 @@ bool Qwen3Core::GroupRunner::advance(std::string& err) {
       }
       m->prof_ms[3] += now_ms() - tp;
 
-      // Output projection input, quantized directly into the NPU A BO.
+      // Output projection input (already inverse-scaled by attention_head when
+      // SmoothQuant is active), quantized directly into the NPU A BO.
       int8_t* a_in = input_buffer();
       if (!a_in) return false;
       run_rows([&](int r) {
@@ -1416,9 +1563,10 @@ bool Qwen3Core::GroupRunner::advance(std::string& err) {
       const float* sc_gu = lw.gateup.scale.data();
       int8_t* a_in = input_buffer();
       if (!a_in) return false;
+      const float* down_inv = lw.down_inv_scale.empty() ? nullptr : lw.down_inv_scale.data();
       run_rows([&](int r) {
         swiglu_quant_row(cur_c + static_cast<size_t>(r) * (2 * F),
-                         s->a_scale[static_cast<size_t>(r)], sc_gu, F,
+                         s->a_scale[static_cast<size_t>(r)], sc_gu, F, down_inv,
                          a_in + static_cast<size_t>(r) * F,
                          s->a_scale[static_cast<size_t>(r)]);
       });
@@ -1681,14 +1829,15 @@ std::string Qwen3Model::info_json() const {
       "\"layers\":%d,\"heads\":%d,\"kv_heads\":%d,\"head_dim\":%d,\"ffn\":%d,\"max_pos\":%d,"
       "\"vocab\":%d,\"rope_theta\":%.0f,\"rms_eps\":%.0e,"
       "\"quant\":\"weights=int8-per-channel,activations=int8-per-row\","
+      "\"smoothquant\":%s,"
       "\"m_variants\":[64,256,512],\"modes\":%d,\"instr_streams\":%d,"
       "\"contexts\":%d,\"weight_bos\":%d,\"weight_bytes\":%zu,"
       "\"loaded\":%s,\"init_ms\":%.1f}",
       m.cfg.hidden, m.cfg.layers, m.cfg.heads, m.cfg.kv_heads, m.cfg.head_dim, m.cfg.ffn,
       m.cfg.max_pos, m.cfg.vocab, static_cast<double>(m.cfg.rope_theta),
-      static_cast<double>(m.cfg.rms_eps), kNumModes, has_npu ? m.npu->num_instr() : 0,
-      has_npu ? 1 : 0, m.model_weight_bos, m.model_weight_bytes, m.loaded ? "true" : "false",
-      m.init_ms);
+      static_cast<double>(m.cfg.rms_eps), m.smoothquant ? "true" : "false", kNumModes,
+      has_npu ? m.npu->num_instr() : 0, has_npu ? 1 : 0, m.model_weight_bos,
+      m.model_weight_bytes, m.loaded ? "true" : "false", m.init_ms);
   return std::string(buf);
 }
 
@@ -1808,12 +1957,14 @@ std::string Qwen3RerankerModel::info_json() const {
       "\"max_pos\":%d,\"vocab\":%d,\"true_token_id\":%d,\"false_token_id\":%d,"
       "\"rope_theta\":%.0f,\"rms_eps\":%.0e,"
       "\"quant\":\"weights=int8-per-channel,activations=int8-per-row\","
+      "\"smoothquant\":%s,"
       "\"m_variants\":[64,256,512],\"modes\":%d,\"instr_streams\":%d,"
       "\"contexts\":%d,\"weight_bos\":%d,\"weight_bytes\":%zu,"
       "\"loaded\":%s,\"init_ms\":%.1f}",
       m.cfg.hidden, m.cfg.layers, m.cfg.heads, m.cfg.kv_heads, m.cfg.head_dim, m.cfg.ffn,
       m.cfg.max_pos, m.cfg.vocab, kRerankTrueTokenId, kRerankFalseTokenId,
-      static_cast<double>(m.cfg.rope_theta), static_cast<double>(m.cfg.rms_eps), kNumModes,
+      static_cast<double>(m.cfg.rope_theta), static_cast<double>(m.cfg.rms_eps),
+      m.smoothquant ? "true" : "false", kNumModes,
       has_npu ? m.npu->num_instr() : 0, has_npu ? 1 : 0, m.model_weight_bos,
       m.model_weight_bytes, m.loaded ? "true" : "false", m.init_ms);
   return std::string(buf);

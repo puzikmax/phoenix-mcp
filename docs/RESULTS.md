@@ -1287,3 +1287,67 @@ Qwen3-Reranker-0.6B` (общий `hw_context`), MCP-код запускался 
   обработка MCP `extra_workspaces` — дубликаты/текущий/нет индекса/нет каталога/лимит/
   валидация; тест query-only `for_workspace` с общим tokenizer, `vector_identity()` и
   отсутствующим sidecar; обновлён smoke-тест схемы и ошибок MCP).
+
+## Этап 2.18 — SmoothQuant-сглаживание активаций Qwen3
+
+- **Мотивация:** основная потеря точности Qwen3 при int8 — выбросы активаций при per-row
+  квантизации (веса per-channel почти не теряют). Сглаживание переносит динамический
+  диапазон между активациями и весами без изменения ABI кернела, числа/размера weight BO
+  (`112` BO / `440 401 920` Б на модель) и времени NPU.
+- **Офлайн-калибровка (`engine/tools/calibrate_qwen3.py`, numpy + tokenizers из `fastflow`):**
+  собирает детерминированную выборку исходников/доков репозитория (чередуя код и `.md`/`.txt`,
+  чанки по 60 строк), для эмбеддинга добавляет query-примеры с инструкцией (сначала, чтобы
+  бюджет токенов их не отрезал), для реранкера — пары в официальной prompt-обвязке
+  (`prefix 39 + body<=464 + suffix 9`). fp32-эталон считает per-layer `absmax` входов
+  четырёх проекций (`qkv`, `o`, `gateup`, `down`), масштабы:
+  `s_j = clamp(max|X_j|^α / max|W_j|^(1-α), 1/100, 100)` при `α=0.5` с нормировкой
+  геометрического среднего к 1 (глобальный множитель не влияет на результат).
+  Команды для полной калибровки:
+  - `calibrate_qwen3.py --model-dir models/Qwen3-Embedding-0.6B --max-tokens 4096 --max-len 256 --batch-tokens 512`
+    (23 последовательности, 4009 токенов, 9 батчей);
+  - `calibrate_qwen3.py --model-dir models/Qwen3-Reranker-0.6B --max-tokens 4096 --max-len 512 --batch-tokens 512`
+    (4096 токенов, 8 последовательностей).
+- **Формат `smoothquant.bin` (401 440 Б):** magic `NPUSQ1\0\0` (8 Б), little-endian header
+  `u32 version=1, layers=28, hidden=1024, q_dim=2048, ffn=3072, resv=0` (32 Б), затем
+  layer-major BF16-векторы `qkv[1024], o[2048], gateup[1024], down[3072]` на слой.
+  Диапазоны масштабов после калибровки: эмбеддинг `qkv 0.379–5.906`, `o 0.157–4.906`,
+  `gateup 0.0095–7.031`, `down 0.149–24.0`; реранкер `qkv 0.371–6.625`, `o 0.266–5.594`,
+  `gateup 0.017–6.094`, `down 0.189–25.75`.
+- **Движок (`engine/src/qwen3.cpp`):** `Qwen3Core::load_smoothquant()` читает файл опционально
+  (нет файла → `smoothquant=false`, прежний режим без изменений), проверяет magic/header
+  (совпадение с `config.json`)/точный размер/конечность и положительность масштабов
+  (`1e-6 < s <= 1e6`); ошибка — фатальная ошибка загрузки модели с текстом
+  `smoothquant.bin: ...`. При загрузке весов колонки умножаются на `s_j` перед per-channel
+  int8-квантованием (`quantize_rows(..., col_scale, ...)`); обратные `1/s_j` вшиваются в
+  `in_norm_w`/`post_norm_w` для QKV и gate-up, применяются в `attention_head` к `ctx` перед
+  O-проекцией и в `swiglu_quant_row` перед down-проекцией (AVX2-умножение). BF16-округление
+  масштабов сокращается в произведении `W×s · X/s`, меняя только динамический диапазон
+  квантизации. `/health` (эмбеддинг и `reranker`) получил поле `"smoothquant": true|false`;
+  строка `"quant"`, `weight_bos=112`, `weight_bytes=440401920`, `modes=12`, `contexts=1`
+  не изменились. При выключенном калибровочном файле `/health` показывает
+  `"smoothquant": false`.
+- **Проверка качества (daemon Qwen3-Embedding + Qwen3-Reranker, `/health` `smoothquant:true`):**
+  | Проверка | без `smoothquant.bin` | с `smoothquant.bin` |
+  |---|---|---|
+  | `verify_qwen3.py` min cosine к fp32 | 0.968272 | **0.991515** (порог 0.95) |
+  | batch vs single / top-1 | 1.0 / 4/4 | 1.0 / 4/4 |
+  | `verify_reranker.py` max \|Δlogit\| | 1.0477 | **0.8663** (порог 2.0) |
+  | `verify_reranker.py` корреляция | 0.997514 | **0.998690** (порог 0.98) |
+  | порядок пар / top-1 (реранкер) | match / True | match / True |
+  Обе проверки — PASS. На маленьком синтетическом наборе `verify_qwen3.py` `exact_order`
+  стал 2/4 против 3/4 (перестановка близких по cosine несвязанных пар); top-1 4/4 сохранён.
+- **Латентность (медианы, `bench_qwen3_http.py --iters 10 --warmup 2` и
+  `bench_rerank_http.py --iters 5 --warmup 2`):**
+  | Сценарий | total без SQ | total с SQ | npu с SQ | host без SQ → с SQ |
+  |---|---|---|---|---|
+  | embed single query (27 tok) | 40.69 | 40.80 | 34.97 | 5.70 → 5.81 |
+  | embed single long (123 tok) | 112.63 | 114.99 | 100.47 | 14.34 → 14.44 |
+  | embed long doc (403 tok) | 234.58 | 236.05 | 186.79 | 49.35 → 49.49 |
+  | embed batch 12 mixed (402 tok) | 213.75 | 215.52 | 186.30 | 28.84 → 29.34 |
+  | rerank 1×512 | 251.8 | 253.4 | 186.5 | 66.5 → 66.7 |
+  | rerank 20×512 | 3962.3 | 3968.2 | 3968.0 | 0.2 → 0.2 |
+  Отличия в пределах шума NPU-замеров (≈1–2 мс); хост-часть добавляет лишь несколько
+  AVX2-умножений (≈0.1–0.5 мс на длинных последовательностях).
+- **Проверки:** сборка `cmake --build engine/build/win --config Release --target npu_encoder`
+  успешна; `unittest discover -s tests` — **96/96 OK** (добавлен `tests/test_smoothquant.py`:
+  формат/порядок BF16-векторов и roundtrip BF16; без numpy тест пропускается).

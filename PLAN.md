@@ -3,7 +3,7 @@
 > Локальный RAG для OpenCode: эмбеддинги и реранкер на AMD Phoenix NPU (XDNA1 / AIE2),
 > движок и кернелы — в этом репозитории (`phoenix-mcp`).
 >
-> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.17) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг и кросс-проектный поиск.
+> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.18) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг, кросс-проектный поиск и SmoothQuant-сглаживание активаций Qwen3.
 > Этап 2.1 реализован: кернел `engine/kernels/gemm_i8_batched.py` (m=64,n=32,k=64) проверен
 > strict-верификацией на всех формах e5-small (M=64/256/512), замеры в `docs/RESULTS.md`.
 > Этап 2.2 (базовая часть) реализован: единый PDI-кернел `engine/kernels/gemm_i8_unified.py`
@@ -61,8 +61,13 @@
 > ` | `), отсечение ложных символов C/C++/JS/TS/Rust. 84 теста OK.
 > Этап 2.17 (MCP-часть) реализован: кросс-проектный поиск `rag_search.extra_workspaces`
 > (общий RRF с ключом `(workspace, chunk_id)` и один общий rerank, метки `[workspace]`,
-> preflight-проверка model/dim/версии sidecar, `note:` для пропущенных путей). **94 теста OK**;
-> дальнейшие идеи (AVX-512/attention microkernel, SmoothQuant, контекст >512, NPU-attention,
+> preflight-проверка model/dim/версии sidecar, `note:` для пропущенных путей). 94 теста OK.
+> Этап 2.18 реализован: SmoothQuant-сглаживание активаций Qwen3 — офлайн `calibrate_qwen3.py`
+> пишет опциональный BF16 `smoothquant.bin` (401 440 Б), движок при загрузке умножает колонки
+> весов на `s_j` и делит активации на `s_j` (RMSNorm QKV/gate-up, `ctx` перед O, SwiGLU перед
+> down); ABI/BO/время NPU не меняются, `/health` отдаёт `smoothquant`. verify_qwen3 min cosine
+> 0.968→0.992, verify_reranker max |Δlogit| 1.05→0.87 (corr 0.9987). **96 тестов OK**;
+> дальнейшие идеи (AVX-512/attention microkernel, контекст >512, NPU-attention,
 > live-reindex для extra-workspaces) — вне текущего объёма.
 
 ## Зафиксированные решения
@@ -253,7 +258,7 @@ phoenix-mcp/
    - свой unified-кернел `gemm_i8_qwen3.py`: формы QKV(1024,4096), O(2048,1024), GATEUP(1024,6144), DOWN(3072,1024), тайл 64×64×32, 12 режимов; с этапа 2.6 — v2 с динамическим RTP-планом воркера и BM=4 для M=256/512 (переиспользование B на 4 M-тайла, компактные rank-4/5 taps);
    - 112 весовых int8 BO (~440 МБ), загрузка/старт ~1.7 с; forward 112 GEMM на запрос (28 слоёв × 4 формы);
    - host-часть: BF16 safetensors → fp32, RMSNorm, per-head Q/K RMSNorm, RoPE theta=1e6, causal GQA attention (AVX2), SwiGLU, last-token pool, L2; инструкция query-эмбеддинга на стороне Python; с этапа 2.6 — быстрые AVX2 exp/softmax/SiLU, fused amax-квантизация, `dot4x2_qk`, zero-copy C (`run_view`);
-   - точность: cosine 0.969–0.990 к fp32-эталону (основная потеря — per-row int8 активаций, веса почти не теряют); top-1 retrieval совпадает;
+   - точность: без калибровки cosine 0.968 (основная потеря — per-row int8 активаций, веса почти не теряют); с этапа 2.18 опциональный SmoothQuant (`smoothquant.bin`) поднимает min cosine до 0.992 и снижает reranker max |Δlogit| 1.05→0.87 без изменений ABI/BO/скорости NPU; top-1 retrieval совпадает;
    - CPU-доля: attention при чанке 256 токенов ~15 GFLOP на чанк (для e5-small ~1.2 GFLOP); замеры в `docs/RESULTS.md`.
 3. **Qwen3-Reranker-0.6B** — тот же движок (реализован, этап 2.5):
    - скор по yes/no-логитам последней позиции (`yes=9693`, `no=2152`, `sigmoid(yes−no)`), шаблон пары «instruction/query/document» (prefix 39 + body ≤ `max_tokens−48` + suffix 9) на стороне Python;
@@ -268,6 +273,7 @@ phoenix-mcp/
 - Этап 2.14: пары реранка отправляются в порядке «длинная+короткая» для упаковки в M=512; кэш скора читается пакетно до NPU и при уверенном top-1 ранний выход срабатывает без NPU; пул сужается до `min(pool, max(k, 6))` при совпадении BM25#1 и vector#1 с отрывом ≥0.12.
 - Этап 2.15: live-reindex изменённых/удалённых файлов перед поиском (`NPU_RAG_LIVE_REINDEX*`), LRU-кэш реранкера `NPU_RAG_RERANK_CACHE_MAX=10000`, prune после вставок и фонового скана.
 - Этап 2.17: `rag_search.extra_workspaces` (до `MAX_EXTRA_WORKSPACES=8`) — дополнительные уже проиндексированные workspace открываются только на чтение (query-only `EmbeddingService.for_workspace` с общим tokenizer/клиентом, sidecar читается по заголовку), затем общий RRF с ключами `(source_index, chunk_id)`, один общий `POST /rerank` (в документ добавляется метка workspace), выдача с `[workspace]` и заметками `note:`; preflight сверяет model/dim/версию sidecar, несовместимый workspace идёт только в BM25; live-reindex для чужих workspace не запускается.
+- Этап 2.18: SmoothQuant для Qwen3-эмбеддинга и реранкера — офлайн-скрипт `engine/tools/calibrate_qwen3.py` собирает детерминированную выборку кода/доков репозитория (плюс query-примеры для эмбеддинга и prompt-пары для реранкера), считает `s_max(|X_j|)^α / max(|W_j|)^(1-α)` (α=0.5, clamp ±100, нормировка геометрическим средним к 1) и пишет BF16 `smoothquant.bin`; движок читает его опционально при старте, валидирует заголовок/размер/конечность масштабов, вшивает `s` в int8-квантование весов и `1/s` в RMSNorm/SwiGLU/ctx; `/health` сообщает `smoothquant: true|false`.
 - Модель/версия и dim индекса хранятся в метаданных; смена модели/версии → сброс sidecar и re-embed всех чанков.
 
 ### Критерии готовности этапа 2
@@ -310,3 +316,4 @@ phoenix-mcp/
 11. Этапы 2.14–2.15: MCP-оптимизации — **сделаны** (упаковка/prefetch реранка, сужение пула, throttle sidecar; live-reindex перед поиском, LRU-кэш 10k).
 12. Этап 2.16: структурный чанкинг — **сделан** (полная цепочка символов, ` | `-списки до 3 символов, отсечение ложных символов).
 13. Этап 2.17: кросс-проектный поиск — **сделан** (`rag_search.extra_workspaces`, общий RRF + rerank, preflight model/dim/версии sidecar, метки `[workspace]`; 94 теста OK).
+14. Этап 2.18: SmoothQuant для Qwen3 — **сделан** (`calibrate_qwen3.py`, опциональный `smoothquant.bin`, `/health.smoothquant`, без изменений ABI/BO/скорости NPU; verify_qwen3/verify_reranker PASS, 96 тестов OK; замеры в `docs/RESULTS.md`).

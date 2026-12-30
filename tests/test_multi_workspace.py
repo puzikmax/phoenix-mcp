@@ -132,6 +132,89 @@ class MultiWorkspaceSearchTests(unittest.TestCase):
         self.assertNotIn("src/beta.py", out)
         self.assertIn('path~"docs/"', lines[0])
 
+    def test_path_filter_workspace_label_prefix_selects_one_workspace(self) -> None:
+        out = do_search(
+            self.store_a,
+            self.indexer_a,
+            "sharedtoken",
+            k=4,
+            path="beta_ws/docs/",
+            extra_sources=[WorkspaceSource(root=self.ws_b, store=self.store_b)],
+        )
+        lines = out.splitlines()
+        self.assertIn("workspaces=1 (beta_ws)", lines[0])
+        self.assertIn('path~"beta_ws/docs/"', lines[0])
+        self.assertIn("[beta_ws] docs/beta.md", out)
+        self.assertNotIn("alpha_ws", out)
+        self.assertNotIn("docs/alpha.md", out)
+        # Backslashes and a bare workspace label are accepted too.
+        out2 = do_search(
+            self.store_a,
+            self.indexer_a,
+            "sharedtoken",
+            k=4,
+            path="beta_ws\\docs\\",
+            extra_sources=[WorkspaceSource(root=self.ws_b, store=self.store_b)],
+        )
+        self.assertIn("[beta_ws] docs/beta.md", out2)
+        self.assertNotIn("alpha_ws", out2)
+        out3 = do_search(
+            self.store_a,
+            self.indexer_a,
+            "crossprojtoken",
+            k=4,
+            path="beta_ws",
+            extra_sources=[WorkspaceSource(root=self.ws_b, store=self.store_b)],
+        )
+        self.assertIn("[beta_ws] src/beta.py", out3)
+        self.assertNotIn("alpha_ws", out3)
+
+    def test_hybrid_label_path_filter_strips_prefix_for_vectors(self) -> None:
+        id_a = _chunk_id(self.store_a, "src/alpha.py")
+        id_b = _chunk_id(self.store_b, "src/beta.py")
+
+        class StubEmbedder:
+            def __init__(self, hits: list[dict]) -> None:
+                self.hits = hits
+                self.calls: list[str | None] = []
+
+            def activate(self) -> None:
+                pass
+
+            def coverage(self) -> tuple[int, int]:
+                return (len(self.hits), len(self.hits))
+
+            def search_vectors(self, query, k, path_filter=None):
+                self.calls.append(path_filter)
+                return {
+                    "ok": True,
+                    "hits": list(self.hits),
+                    "model": "stub-model",
+                    "dim": 8,
+                    "count": len(self.hits),
+                    "timings": {},
+                }
+
+        primary = StubEmbedder([{"id": id_a, "score": 0.9}])
+        extra = StubEmbedder([{"id": id_b, "score": 0.9}])
+        with mock.patch.dict(os.environ, {"NPU_RAG_RERANK": "0"}):
+            out = do_search(
+                self.store_a,
+                self.indexer_a,
+                "crossprojtoken",
+                k=2,
+                path="beta_ws/src/",
+                embedder=primary,
+                extra_sources=[
+                    WorkspaceSource(root=self.ws_b, store=self.store_b, embedder=extra)
+                ],
+            )
+        self.assertIn("workspaces=1 (beta_ws)", out.splitlines()[0])
+        self.assertIn("[beta_ws] src/beta.py", out)
+        self.assertNotIn("alpha_ws", out)
+        self.assertEqual(primary.calls, [])
+        self.assertEqual(extra.calls, ["src/"])
+
     def test_lexical_merge_no_results_message(self) -> None:
         out = do_search(
             self.store_a,

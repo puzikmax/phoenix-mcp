@@ -3,7 +3,7 @@
 > Локальный RAG для OpenCode: эмбеддинги и реранкер на AMD Phoenix NPU (XDNA1 / AIE2),
 > движок и кернелы — в этом репозитории (`phoenix-mcp`).
 >
-> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.18) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг, кросс-проектный поиск и SmoothQuant-сглаживание активаций Qwen3.
+> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.19) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг, кросс-проектный поиск, SmoothQuant-сглаживание активаций Qwen3 и head+tail усечение длинных документов реранкера.
 > Этап 2.1 реализован: кернел `engine/kernels/gemm_i8_batched.py` (m=64,n=32,k=64) проверен
 > strict-верификацией на всех формах e5-small (M=64/256/512), замеры в `docs/RESULTS.md`.
 > Этап 2.2 (базовая часть) реализован: единый PDI-кернел `engine/kernels/gemm_i8_unified.py`
@@ -66,9 +66,12 @@
 > пишет опциональный BF16 `smoothquant.bin` (401 440 Б), движок при загрузке умножает колонки
 > весов на `s_j` и делит активации на `s_j` (RMSNorm QKV/gate-up, `ctx` перед O, SwiGLU перед
 > down); ABI/BO/время NPU не меняются, `/health` отдаёт `smoothquant`. verify_qwen3 min cosine
-> 0.968→0.992, verify_reranker max |Δlogit| 1.05→0.87 (corr 0.9987). **96 тестов OK**;
-> дальнейшие идеи (AVX-512/attention microkernel, контекст >512, NPU-attention,
-> live-reindex для extra-workspaces) — вне текущего объёма.
+> 0.968→0.992, verify_reranker max |Δlogit| 1.05→0.87 (corr 0.9987). 96 тестов OK.
+> Этап 2.19 реализован: head+tail усечение длинных документов реранкера (`tokenizer_helper.py`:
+> 70% начала + `\n...\n` + 30% конца для `body_max`/bucket-бюджета) и path-фильтр с префиксом
+> workspace-метки в `_do_search_multi` (выбор одного workspace, обрезка префикса для BM25 и
+> `/search`). **100 тестов OK**; дальнейшие идеи (AVX-512/attention microkernel, контекст >512,
+> NPU-attention, live-reindex для extra-workspaces) — вне текущего объёма.
 
 ## Зафиксированные решения
 
@@ -263,7 +266,7 @@ phoenix-mcp/
 3. **Qwen3-Reranker-0.6B** — тот же движок (реализован, этап 2.5):
    - скор по yes/no-логитам последней позиции (`yes=9693`, `no=2152`, `sigmoid(yes−no)`), шаблон пары «instruction/query/document» (prefix 39 + body ≤ `max_tokens−48` + suffix 9) на стороне Python;
    - реранк топ-20 кандидатов → топ-8 (`NPU_RAG_RERANK_TOP=20`, `NPU_RAG_RERANK_MAX_TOKENS=512`; 256 — быстрый режим); общий `hw_context` с Qwen3-Embedding-0.6B (`npu_contexts=1`); с 2.7 — кэш скоров в SQLite, батчевый ранний выход и bucket-упаковка 257..288→256;
-   - реранкер не выбирается как модель эмбеддингов (`RERANKER_SPECS` отдельно, движок отвергает CrossEncoder-каталог как `--model-dir`).
+   - реранкер не выбирается как модель эмбеддингов (`RERANKER_SPECS` отдельно, движок отвергает CrossEncoder-каталог как `--model-dir`); с 2.19 длинные документы при обрезке сохраняют начало и конец (70%/разделитель `\n...\n`/30%), а не только начало.
 
 ### Интеграция с MCP (этапы 2.4–2.7, 2.14–2.17 — сделано)
 
@@ -274,6 +277,7 @@ phoenix-mcp/
 - Этап 2.15: live-reindex изменённых/удалённых файлов перед поиском (`NPU_RAG_LIVE_REINDEX*`), LRU-кэш реранкера `NPU_RAG_RERANK_CACHE_MAX=10000`, prune после вставок и фонового скана.
 - Этап 2.17: `rag_search.extra_workspaces` (до `MAX_EXTRA_WORKSPACES=8`) — дополнительные уже проиндексированные workspace открываются только на чтение (query-only `EmbeddingService.for_workspace` с общим tokenizer/клиентом, sidecar читается по заголовку), затем общий RRF с ключами `(source_index, chunk_id)`, один общий `POST /rerank` (в документ добавляется метка workspace), выдача с `[workspace]` и заметками `note:`; preflight сверяет model/dim/версию sidecar, несовместимый workspace идёт только в BM25; live-reindex для чужих workspace не запускается.
 - Этап 2.18: SmoothQuant для Qwen3-эмбеддинга и реранкера — офлайн-скрипт `engine/tools/calibrate_qwen3.py` собирает детерминированную выборку кода/доков репозитория (плюс query-примеры для эмбеддинга и prompt-пары для реранкера), считает `s_max(|X_j|)^α / max(|W_j|)^(1-α)` (α=0.5, clamp ±100, нормировка геометрическим средним к 1) и пишет BF16 `smoothquant.bin`; движок читает его опционально при старте, валидирует заголовок/размер/конечность масштабов, вшивает `s` в int8-квантование весов и `1/s` в RMSNorm/SwiGLU/ctx; `/health` сообщает `smoothquant: true|false`.
+- Этап 2.19: `rag_search.path` с префиксом метки workspace (`beta_ws/src/...`, в т.ч. `\` и голая метка) выбирает только этот workspace и передаёт в BM25/`/search` обрезанный относительный фильтр; без совпадения метки path применяется ко всем workspace как раньше. В `tokenizer_helper.py` длинные документы реранкера обрезаются head+tail (`70%` начала + `\n...\n` + `30%` конца) под `body_max` (464) или bucket-бюджет (256), сохраняя фиксированный префикс инструкции/запроса и хвост чанка.
 - Модель/версия и dim индекса хранятся в метаданных; смена модели/версии → сброс sidecar и re-embed всех чанков.
 
 ### Критерии готовности этапа 2
@@ -317,3 +321,4 @@ phoenix-mcp/
 12. Этап 2.16: структурный чанкинг — **сделан** (полная цепочка символов, ` | `-списки до 3 символов, отсечение ложных символов).
 13. Этап 2.17: кросс-проектный поиск — **сделан** (`rag_search.extra_workspaces`, общий RRF + rerank, preflight model/dim/версии sidecar, метки `[workspace]`; 94 теста OK).
 14. Этап 2.18: SmoothQuant для Qwen3 — **сделан** (`calibrate_qwen3.py`, опциональный `smoothquant.bin`, `/health.smoothquant`, без изменений ABI/BO/скорости NPU; verify_qwen3/verify_reranker PASS, 96 тестов OK; замеры в `docs/RESULTS.md`).
+15. Этап 2.19: head+tail реранкера и path-фильтр по метке workspace — **сделан** (`tokenizer_helper.py`, `_do_search_multi`; 100 тестов OK).

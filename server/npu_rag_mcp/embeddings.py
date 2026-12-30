@@ -91,6 +91,11 @@ def chunk_rerank_text(row: dict[str, Any]) -> str:
     return chunk_embed_text(row)
 
 
+# Bump when tokenizer-side truncation changes the scored token pair for the
+# same (model, settings, query, document) tuple, e.g. head-only -> head+tail.
+_RERANK_CACHE_FORMAT = "trunc=ht70-v1"
+
+
 def _rerank_cache_key(
     model: str,
     instruction: str,
@@ -104,6 +109,7 @@ def _rerank_cache_key(
     h = hashlib.sha256()
     parts = (
         model,
+        _RERANK_CACHE_FORMAT,
         instruction,
         str(max_tokens),
         str(bucket_tokens),

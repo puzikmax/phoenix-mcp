@@ -662,15 +662,37 @@ def _do_search_multi(
     extra_sources: list[WorkspaceSource],
     notes: list[str] | None,
 ) -> str:
-    sources = [
+    all_sources = [
         WorkspaceSource(
             root=getattr(indexer, "root", None),
             store=store,
             embedder=embedder,
         )
     ]
-    sources.extend(extra_sources)
-    labels = _workspace_labels([s.root for s in sources])
+    all_sources.extend(extra_sources)
+    all_labels = _workspace_labels([s.root for s in all_sources])
+    matched_index: int | None = None
+    effective_path = path_filter
+    if path_filter:
+        norm_filter = path_filter.replace("\\", "/")
+        low_filter = norm_filter.lower()
+        for i, label in enumerate(all_labels):
+            low_label = label.lower()
+            if low_filter == low_label or low_filter.startswith(low_label + "/"):
+                matched_index = i
+                rest = norm_filter[len(label):]
+                effective_path = rest[1:] if rest.startswith("/") else rest
+                if not effective_path:
+                    effective_path = None
+                break
+    if matched_index is not None:
+        sources = [all_sources[matched_index]]
+        labels = [all_labels[matched_index]]
+        source_paths: list[str | None] = [effective_path]
+    else:
+        sources = all_sources
+        labels = all_labels
+        source_paths = [path_filter] * len(sources)
     labels_str = ", ".join(labels)
     all_notes = list(notes or [])
     cand_k = (
@@ -681,8 +703,8 @@ def _do_search_multi(
 
     bm25_lists: list[list[dict[str, Any]]] = []
     match_flags: list[str] = []
-    for source in sources:
-        bm, mu = _bm25_candidates(source.store, terms, cand_k, path_filter)
+    for i, source in enumerate(sources):
+        bm, mu = _bm25_candidates(source.store, terms, cand_k, source_paths[i])
         bm25_lists.append(bm)
         match_flags.append(mu)
     match_used = "AND+OR" if "AND+OR" in match_flags else "AND"
@@ -753,7 +775,7 @@ def _do_search_multi(
                     )
                     continue
         try:
-            vec = emb.search_vectors(query, k=cand_k, path_filter=path_filter)
+            vec = emb.search_vectors(query, k=cand_k, path_filter=source_paths[i])
         except Exception as exc:  # noqa: BLE001
             vec = {
                 "ok": False,

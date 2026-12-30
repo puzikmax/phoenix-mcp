@@ -24,7 +24,9 @@ Errors: {"ok": false, "error": "..."} (the helper stays alive).
 
 Rerank pairs use the Qwen3-Reranker template: a fixed system/user prefix, a
 body "<Instruct>: ...\\n<Query>: ...\\n<Document>: ..." truncated to fit inside
-max_tokens, and a fixed assistant suffix (think block) at the end.
+max_tokens, and a fixed assistant suffix (think block) at the end. Documents
+that exceed the body budget are trimmed head+tail (70% head + "\\n...\\n" +
+30% tail) so conclusions/returns at the end of long chunks survive.
 
 This module is executed as a script, never imported by the MCP core.
 """
@@ -46,6 +48,10 @@ RERANK_PREFIX = (
 RERANK_SUFFIX = (
     "<|im_end|>\n<|im_start|>assistant\n thinking\n\n\n</think>\n\n"
 )
+# When a document exceeds the pair budget, keep the beginning and the end so
+# return statements / conclusions at the tail of long chunks are not lost.
+RERANK_TRUNCATION_SEPARATOR = "\n...\n"
+RERANK_HEAD_FRACTION = 0.7
 
 
 class Helper:
@@ -115,6 +121,33 @@ class Helper:
         self._rerank_models[model_dir] = cached
         return cached
 
+    @staticmethod
+    def _fit_body_ids(
+        full_ids: list[int],
+        limit: int,
+        prefix_len: int,
+        sep_ids: list[int],
+    ) -> list[int]:
+        """Cap a body to `limit` tokens, preserving prefix and doc head+tail."""
+        if len(full_ids) <= limit:
+            return full_ids
+        prefix_len = min(max(0, prefix_len), len(full_ids))
+        available = limit - prefix_len
+        doc_ids = full_ids[prefix_len:]
+        # For very small budgets (or a prefix that already fills the budget)
+        # fall back to the historical head-only truncation.
+        if not doc_ids or available < len(sep_ids) + 2:
+            return full_ids[:limit]
+        budget = available - len(sep_ids)
+        head_n = max(1, int(budget * RERANK_HEAD_FRACTION))
+        tail_n = budget - head_n
+        if tail_n < 1:
+            head_n = max(1, budget - 1)
+            tail_n = max(1, budget - head_n)
+        if len(doc_ids) <= head_n + tail_n:
+            return full_ids[:limit]
+        return full_ids[:prefix_len] + doc_ids[:head_n] + sep_ids + doc_ids[-tail_n:]
+
     def encode_rerank(
         self,
         model_dir: str,
@@ -160,10 +193,24 @@ class Helper:
         encs = tok.encode_batch(bodies)
         target_body = bucket_tokens - overhead if bucket_tokens > 0 else 0
         prefix_len: int | None = None
+        sep_ids: list[int] = []
+
+        def ensure_split_meta() -> tuple[int, list[int]]:
+            nonlocal prefix_len, sep_ids
+            if prefix_len is None:
+                prefix_len = len(tok.encode(body_prefix).ids)
+                sep_ids = [int(i) for i in tok.encode(RERANK_TRUNCATION_SEPARATOR).ids]
+            return prefix_len, sep_ids
+
         trimmed = 0
         ids: list[list[int]] = []
         for enc in encs:
-            body_ids = [int(i) for i in enc.ids][:body_max]
+            full_ids = [int(i) for i in enc.ids]
+            if len(full_ids) > body_max:
+                pl, sp = ensure_split_meta()
+                body_ids = self._fit_body_ids(full_ids, body_max, pl, sp)
+            else:
+                body_ids = full_ids
             total = overhead + len(body_ids)
             if (
                 bucket_tokens > 0
@@ -172,12 +219,11 @@ class Helper:
                 and target_body >= 1
                 and target_body < len(body_ids)
             ):
-                if prefix_len is None:
-                    prefix_len = len(tok.encode_batch([body_prefix])[0].ids)
+                pl, sp = ensure_split_meta()
                 # Keep the fixed instruction/query prefix and at least a short
                 # document tail; otherwise fall back to the full pair.
-                if target_body - prefix_len >= 8:
-                    body_ids = body_ids[:target_body]
+                if target_body - pl >= 8:
+                    body_ids = self._fit_body_ids(full_ids, target_body, pl, sp)
                     trimmed += 1
             seq = prefix_ids + body_ids + suffix_ids
             if not seq:

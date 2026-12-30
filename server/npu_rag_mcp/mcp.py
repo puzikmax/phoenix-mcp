@@ -27,7 +27,8 @@ INSTRUCTIONS = (
     "switching branches, and rag_status to check indexing progress, embedding coverage, "
     "reranker and engine status. Cross-project questions: pass extra_workspaces (already "
     "indexed repository paths) to search several workspaces with one shared RRF and rerank; "
-    "results are tagged with [workspace]."
+    "results are tagged with [workspace]. The path filter may start with a workspace label "
+    "(e.g. 'other_repo/src/') to restrict the search to that workspace."
 )
 
 _TOOLS: list[dict[str, Any]] = [
@@ -56,7 +57,11 @@ _TOOLS: list[dict[str, Any]] = [
                 },
                 "path": {
                     "type": "string",
-                    "description": "Optional substring filter on file paths (e.g. 'src/' or '.cpp').",
+                    "description": (
+                        "Optional substring filter on file paths (e.g. 'src/' or '.cpp'). When "
+                        "using extra_workspaces, may start with a workspace label (e.g. "
+                        "'other_repo/src/') to search only that workspace."
+                    ),
                 },
                 "extra_workspaces": {
                     "type": "array",

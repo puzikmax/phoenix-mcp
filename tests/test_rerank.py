@@ -18,6 +18,9 @@ class _FakeTokenizer:
     def __init__(self) -> None:
         self.bodies: list[str] = []
 
+    def encode(self, text):
+        return SimpleNamespace(ids=list(range(100, 100 + len(text))))
+
     def encode_batch(self, bodies):
         self.bodies.extend(bodies)
         return [SimpleNamespace(ids=list(range(100, 100 + len(b)))) for b in bodies]
@@ -56,6 +59,50 @@ class RerankTemplateHelperTests(unittest.TestCase):
             "<Instruct>: do the task\n<Query>: what?\n<Document>: document B",
         )
         self.assertEqual(resp["ids"][0][39:-9], list(range(100, 100 + 16)))
+
+    def test_head_tail_truncation_keeps_prefix_and_document_tail(self) -> None:
+        helper, _tok, prefix, suffix = self._helper()
+        instruction, query = "i", "q"
+        body_prefix = f"<Instruct>: {instruction}\n<Query>: {query}\n<Document>: "
+        doc = "x" * 2000
+        resp = helper.encode_rerank("M", 512, instruction, query, [doc])
+        seq = resp["ids"][0]
+        body_ids = seq[len(prefix):-len(suffix)]
+        self.assertEqual(resp["body_max_tokens"], 464)
+        self.assertEqual(len(body_ids), 464)
+        self.assertEqual(seq[:39], prefix)
+        self.assertEqual(seq[-9:], suffix)
+        pl = len(body_prefix)
+        sep_ids = list(range(100, 100 + len("\n...\n")))
+        full_ids = list(range(100, 100 + pl + len(doc)))
+        budget = 464 - pl - len(sep_ids)
+        head_n = int(budget * 0.7)
+        tail_n = budget - head_n
+        expected = (
+            full_ids[:pl]
+            + full_ids[pl:pl + head_n]
+            + sep_ids
+            + full_ids[-tail_n:]
+        )
+        self.assertEqual(body_ids, expected)
+        self.assertNotEqual(body_ids, full_ids[:464])
+        self.assertEqual(body_ids[-tail_n:], full_ids[-tail_n:])
+
+    def test_head_tail_bucket_trim_preserves_document_tail(self) -> None:
+        helper, _tok, prefix, suffix = self._helper()
+        instruction, query = "i", "q"
+        body_prefix = f"<Instruct>: {instruction}\n<Query>: {query}\n<Document>: "
+        body_len = 257 - len(prefix) - len(suffix)
+        doc = "x" * (body_len - len(body_prefix))
+        resp = helper.encode_rerank(
+            "M", 512, instruction, query, [doc], bucket_tokens=256, bucket_slack=32
+        )
+        self.assertEqual(resp["bucket_trimmed"], 1)
+        self.assertEqual(resp["lengths"], [256])
+        body_ids = resp["ids"][0][len(prefix):-len(suffix)]
+        self.assertEqual(len(body_ids), 256 - len(prefix) - len(suffix))
+        # The final token of the original chunk survives at the body end.
+        self.assertEqual(body_ids[-1], 100 + body_len - 1)
 
     def test_bucket_pack_trims_257_288_to_256(self) -> None:
         helper, _tok, prefix, suffix = self._helper()

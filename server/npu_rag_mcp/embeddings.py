@@ -126,12 +126,14 @@ class EmbeddingService:
         *,
         client: Any | None = None,
         tokenizer: Any | None = None,
+        query_only: bool = False,
     ) -> None:
         self.store = store
         self.root = Path(root)
         self.sidecar_path = config.vectors_path(self.root)
         self._client = client if client is not None else EngineClient()
         self._tokenizer = tokenizer if tokenizer is not None else TokenizerClient()
+        self._query_only = bool(query_only)
         self._lock = threading.RLock()
         self._cond = threading.Condition()
         self._state_loaded = False
@@ -161,6 +163,20 @@ class EmbeddingService:
         self._last_embed_at: float | None = None
 
     # -- public lifecycle -------------------------------------------------
+
+    def for_workspace(self, store: Store, root: Path) -> "EmbeddingService":
+        """Query-only service for another workspace sharing engine/tokenizer.
+
+        The caller owns the extra store and must not call `stop()` on the
+        returned service (that would close the shared tokenizer subprocess).
+        """
+        return EmbeddingService(
+            store,
+            root,
+            client=self._client,
+            tokenizer=self._tokenizer,
+            query_only=True,
+        )
 
     def activate(self) -> None:
         """Starts the background embedding worker lazily (first MCP request)."""
@@ -236,6 +252,18 @@ class EmbeddingService:
         self._meta_dim = self._dim
         self._vectors = {}
         if not self._model_name or self._dim <= 0 or self._meta_version != vectors.VERSION:
+            return
+        if self._query_only:
+            # Extra-workspace search only needs the vector count; the daemon
+            # mmaps/reads the sidecar itself, so avoid loading all rows into RAM.
+            self._meta_count = 0
+            try:
+                if self.sidecar_path.exists():
+                    hdr = vectors.read_sidecar_header(self.sidecar_path)
+                    if hdr["dim"] == self._dim:
+                        self._meta_count = int(hdr["count"])
+            except Exception:  # noqa: BLE001 - bad sidecar -> no vectors
+                self._meta_count = 0
             return
         try:
             if self.sidecar_path.exists():
@@ -487,7 +515,7 @@ class EmbeddingService:
         """(embedded chunks, total chunks)."""
         with self._lock:
             self._load_state_locked()
-            embedded = len(self._vectors)
+            embedded = self._meta_count if self._query_only else len(self._vectors)
         try:
             total = int(self.store.stats()["chunks"])
         except Exception:  # noqa: BLE001
@@ -521,7 +549,7 @@ class EmbeddingService:
                 return out
             model_name = self._model_name
             dim = self._dim
-            count = len(self._vectors)
+            count = self._meta_count if self._query_only else len(self._vectors)
         out["model"] = model_name
         out["dim"] = dim
         out["count"] = count

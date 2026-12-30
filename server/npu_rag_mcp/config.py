@@ -96,6 +96,15 @@ SPECIAL_LANG_BY_NAME = {
 }
 
 
+def is_refused_workspace_root(root: Path) -> bool:
+    """True for the user's home directory or a drive/filesystem root."""
+    try:
+        resolved = Path(root).expanduser().resolve()
+    except Exception:  # noqa: BLE001
+        return True
+    return resolved == Path.home().resolve() or resolved.parent == resolved
+
+
 def workspace_root() -> Path:
     """Workspace root: env override or current working directory (set by OpenCode).
 
@@ -105,7 +114,7 @@ def workspace_root() -> Path:
     """
     raw = os.environ.get("NPU_RAG_WORKSPACE") or os.getcwd()
     root = Path(raw).expanduser().resolve()
-    if root == Path.home().resolve() or root.parent == root:
+    if is_refused_workspace_root(root):
         raise RuntimeError(
             f"refusing to use {root} as RAG workspace (home/drive root); "
             "open a project directory or set NPU_RAG_WORKSPACE"
@@ -308,6 +317,7 @@ HYBRID_CAND_MIN = 32
 HYBRID_CAND_MAX = 100
 VECTOR_SEARCH_MAX_K = 256
 SIDECAR_REFRESH_SECONDS = 0.5
+MAX_EXTRA_WORKSPACES = 8
 
 # Reranker (Stage 2.5): Qwen3-Reranker-0.6B, yes/no logits at the last token.
 RERANK_DEFAULT_INSTRUCTION = (

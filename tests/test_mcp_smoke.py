@@ -142,6 +142,10 @@ class McpSmokeTest(unittest.TestCase):
         self.assertEqual(names, ["rag_search", "rag_index", "rag_status"])
         for t in tools["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")
+        search_tool = next(t for t in tools["result"]["tools"] if t["name"] == "rag_search")
+        extra_schema = search_tool["inputSchema"]["properties"]["extra_workspaces"]
+        self.assertEqual(extra_schema["type"], "array")
+        self.assertEqual(extra_schema["items"], {"type": "string"})
 
         # Status works immediately (before indexing finishes).
         status = proc.request("tools/call", {"name": "rag_status", "arguments": {}})
@@ -181,6 +185,11 @@ class McpSmokeTest(unittest.TestCase):
 
         # Tool error is reported with isError=true, server stays alive.
         res = proc.request("tools/call", {"name": "rag_search", "arguments": {"query": ""}})
+        self.assertTrue(res["result"]["isError"])
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_search", "arguments": {"query": "load", "extra_workspaces": [123]}},
+        )
         self.assertTrue(res["result"]["isError"])
         res = proc.request("tools/call", {"name": "no_such_tool", "arguments": {}})
         self.assertTrue(res["result"]["isError"])

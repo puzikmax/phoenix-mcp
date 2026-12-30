@@ -1247,3 +1247,36 @@ Qwen3-Reranker-0.6B` (общий `hw_context`), MCP-код запускался 
   Rust `impl`/lifetimes/локальных `let`, вложенных Markdown-заголовков,
   границы закрывающего блока и списка нескольких символов в чанке);
   `verify_mcp_hybrid.py` и `verify_mcp_rerank.py` — PASS.
+
+## Этап 2.17 — кросс-проектный поиск (`extra_workspaces`)
+
+- `server/npu_rag_mcp/mcp.py`: у `rag_search` в `inputSchema` добавлен опциональный
+  `extra_workspaces: string[]`; `RAGServer.tool_search()` валидирует тип, разрешает
+  относительные пути от текущего workspace, дедуплицирует с учётом регистра (Windows),
+  отсекает домашний/корневой каталог (`config.is_refused_workspace_root`), ограничивает
+  число чужих workspace (`config.MAX_EXTRA_WORKSPACES = 8`) и открывает только уже
+  существующие `config.db_path(root).is_file()` (отсутствующий индекс не создаётся, а
+  попадает в `note: skipped ...`). Временные `Store` и query-only `EmbeddingService`
+  закрываются в `finally`; для чужих workspace не запускаются tokenizer/фоновый воркер.
+- `server/npu_rag_mcp/embeddings.py`: `EmbeddingService.for_workspace()` возвращает
+  query-only сервис с общими `client`/`tokenizer`; в query-only режиме из sidecar читается
+  только заголовок (`count`), без загрузки всех fp16-строк в память.
+- `server/npu_rag_mcp/search.py`:
+  - `WorkspaceSource` + `_do_search_multi()`: BM25 (AND + добор OR) по каждому workspace,
+    векторные кандидаты через его sidecar; при недоступности вектора в одном workspace
+    остальные продолжают работать, а причина выводится `note:`;
+  - `rrf_fuse_multi()`: единая RRF-карта с ключами `(source_index, chunk_id)` — локальные
+    SQLite id чанков из разных workspace не сталкиваются; ранги считаются внутри каждого
+    workspace (BM25 и vector), поэтому выдача не перекошена размером корпуса;
+  - один общий пул RRF (≥ k и `NPU_RAG_RERANK_TOP`) уходит в `_rerank_candidates()` один
+    раз; к тексту документа добавляется метка workspace, поэтому одинаковые пути из разных
+    проектов различаются и в реранке, и в кэше;
+  - при гибридном сбое всех векторов — round-robin лексический merge; формат выдачи с
+    `extra_workspaces`: заголовок `workspaces=N (label, ...)`, префикс `[label]` у сниппетов,
+    `note:` для пропущенных workspace; без `extra_workspaces` вывод не изменился.
+- **Проверки:** `unittest discover -s tests` — **93/93 OK** (добавлены
+  `tests/test_multi_workspace.py`: namespaced RRF, лексический merge с совпадающими
+  локальными id, path-фильтр и notes, общий RRF+один реранк со stub-эмбеддерами,
+  частичный отказ вектора, обработка MCP `extra_workspaces` — дубликаты/текущий/нет
+  индекса/нет каталога/лимит/валидация; тест query-only `for_workspace` с общим
+  tokenizer и отсутствующим sidecar; обновлён smoke-тест схемы и ошибок MCP).

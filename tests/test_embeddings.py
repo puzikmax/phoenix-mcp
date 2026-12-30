@@ -441,6 +441,57 @@ class EmbeddingServiceTests(EmbeddingFixture):
         self.assertIn("docs/alpha.md", out)
         self.assertIn("score=", out)
 
+    def test_for_workspace_query_only_shares_tokenizer_and_handles_missing_sidecar(self) -> None:
+        self.service.activate()
+        self.wait_backfill()
+        extra_root = self.base / "extra_ws"
+        write(extra_root / "docs" / "gamma.md", "# Gamma\n\ngamma epsilon lambda\n")
+        extra_store = Store(config.db_path(extra_root))
+        indexer = Indexer(extra_store, extra_root)
+        indexer.start()
+        try:
+            self.assertTrue(indexer.initial_ready.wait(8))
+            wait_idle(indexer)
+            extra_tok = FakeTokenizer()
+            full_extra = EmbeddingService(
+                extra_store, extra_root, client=self.client, tokenizer=extra_tok
+            )
+            full_extra.activate()
+            self.assertTrue(
+                wait_until(
+                    lambda: full_extra.coverage()[0] == full_extra.coverage()[1] > 0
+                    and full_extra.status()["phase"] == "idle",
+                    8,
+                ),
+                full_extra.status(),
+            )
+            full_extra.stop()
+            self.assertTrue(extra_tok.closed)
+            extra_total = extra_store.stats()["chunks"]
+            query_only = self.service.for_workspace(extra_store, extra_root)
+            self.assertEqual(query_only.coverage(), (extra_total, extra_total))
+            before = len(self.tokenizer.calls)
+            res = query_only.search_vectors("gamma epsilon", k=2)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["model"], "multilingual-e5-small")
+            self.assertTrue(res["hits"])
+            self.assertEqual(len(self.tokenizer.calls), before + 1)
+            self.assertEqual(self.tokenizer.calls[-1]["prefix"], "query: ")
+            self.assertFalse(self.tokenizer.closed)
+            hits = extra_store.get_chunks_by_ids([h["id"] for h in res["hits"]])
+            top = hits[res["hits"][0]["id"]]
+            self.assertIn("gamma", top["content"].lower())
+            # Missing sidecar must surface "no vectors yet" even if SQLite meta says count > 0.
+            config.vectors_path(extra_root).unlink()
+            query_only_missing = self.service.for_workspace(extra_store, extra_root)
+            res_missing = query_only_missing.search_vectors("gamma epsilon", k=2)
+            self.assertFalse(res_missing["ok"])
+            self.assertEqual(res_missing["error"], "no vectors yet")
+            self.assertEqual(query_only_missing.coverage(), (0, extra_total))
+        finally:
+            indexer.stop()
+            extra_store.close()
+
     def test_model_change_reembeds_all(self) -> None:
         self.service.activate()
         self.wait_backfill()

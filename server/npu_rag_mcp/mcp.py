@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import traceback
@@ -12,7 +13,7 @@ from typing import Any
 from . import __version__, config
 from .embeddings import EmbeddingService
 from .indexer import Indexer
-from .search import do_search
+from .search import WorkspaceSource, do_search
 from .store import Store
 
 INSTRUCTIONS = (
@@ -24,8 +25,9 @@ INSTRUCTIONS = (
     "(top candidates -> top results). It falls back to hybrid RRF or lexical BM25 when the "
     "reranker/embeddings are unavailable or backfilling. Call rag_index after large changes or "
     "switching branches, and rag_status to check indexing progress, embedding coverage, "
-    "reranker and engine status. Cross-project questions: search is scoped to the current "
-    "workspace only."
+    "reranker and engine status. Cross-project questions: pass extra_workspaces (already "
+    "indexed repository paths) to search several workspaces with one shared RRF and rerank; "
+    "results are tagged with [workspace]."
 )
 
 _TOOLS: list[dict[str, Any]] = [
@@ -55,6 +57,14 @@ _TOOLS: list[dict[str, Any]] = [
                 "path": {
                     "type": "string",
                     "description": "Optional substring filter on file paths (e.g. 'src/' or '.cpp').",
+                },
+                "extra_workspaces": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional paths of other already-indexed workspaces to search together "
+                        "with the current one (shared RRF + rerank; results tagged [workspace])."
+                    ),
                 },
             },
             "required": ["query"],
@@ -110,6 +120,70 @@ class RAGServer:
 
     # -- tools ------------------------------------------------------------
 
+    def _open_extra_workspaces(
+        self, raw_paths: list[str]
+    ) -> tuple[list[WorkspaceSource], list[str]]:
+        notes: list[str] = []
+        candidates: list[tuple[str, Path]] = []
+        current_key = os.path.normcase(str(self.root))
+        seen = {current_key}
+        for raw in raw_paths:
+            text = raw.strip()
+            if not text:
+                notes.append("skipped empty extra workspace path")
+                continue
+            p = Path(text).expanduser()
+            if not p.is_absolute():
+                p = self.root / p
+            try:
+                root = p.resolve()
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"skipped {text!r}: {exc}")
+                continue
+            if not root.is_dir():
+                notes.append(f"skipped {root}: directory not found")
+                continue
+            if config.is_refused_workspace_root(root):
+                notes.append(f"skipped {root}: refusing home/drive root as workspace")
+                continue
+            key = os.path.normcase(str(root))
+            if key in seen:
+                if key == current_key:
+                    notes.append(f"skipped {root}: already the current workspace")
+                else:
+                    notes.append(f"skipped {root}: duplicate extra workspace")
+                continue
+            seen.add(key)
+            candidates.append((text, root))
+        if len(candidates) > config.MAX_EXTRA_WORKSPACES:
+            notes.append(
+                f"only the first {config.MAX_EXTRA_WORKSPACES} extra workspaces are searched"
+            )
+            candidates = candidates[: config.MAX_EXTRA_WORKSPACES]
+        sources: list[WorkspaceSource] = []
+        for _text, root in candidates:
+            db = config.db_path(root)
+            if not db.is_file():
+                notes.append(
+                    f"skipped {root}: no index yet (run rag_index with workspace={root})"
+                )
+                continue
+            try:
+                extra_store = Store(db)
+            except Exception as exc:  # noqa: BLE001
+                notes.append(
+                    f"skipped {root}: cannot open index ({type(exc).__name__}: {exc})"
+                )
+                continue
+            sources.append(
+                WorkspaceSource(
+                    root=root,
+                    store=extra_store,
+                    embedder=self.embedder.for_workspace(extra_store, root),
+                )
+            )
+        return sources, notes
+
     def tool_search(self, args: dict[str, Any]) -> str:
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
@@ -121,8 +195,35 @@ class RAGServer:
         path = args.get("path")
         if path is not None and not isinstance(path, str):
             raise ValueError("'path' must be a string")
+        raw_extras = args.get("extra_workspaces")
+        extra_args: list[str] = []
+        if raw_extras is not None:
+            if isinstance(raw_extras, str):
+                raw_extras = [raw_extras]
+            if not isinstance(raw_extras, list) or not all(
+                isinstance(p, str) for p in raw_extras
+            ):
+                raise ValueError("'extra_workspaces' must be an array of strings")
+            extra_args = list(raw_extras)
         self.embedder.activate()
-        return do_search(self.store, self.indexer, query, k=k, path=path, embedder=self.embedder)
+        sources, notes = self._open_extra_workspaces(extra_args)
+        try:
+            return do_search(
+                self.store,
+                self.indexer,
+                query,
+                k=k,
+                path=path,
+                embedder=self.embedder,
+                extra_sources=sources,
+                notes=notes,
+            )
+        finally:
+            for source in sources:
+                try:
+                    source.store.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def tool_index(self, args: dict[str, Any]) -> str:
         paths = args.get("paths")

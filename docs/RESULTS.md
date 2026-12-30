@@ -1260,11 +1260,17 @@ Qwen3-Reranker-0.6B` (общий `hw_context`), MCP-код запускался 
   закрываются в `finally`; для чужих workspace не запускаются tokenizer/фоновый воркер.
 - `server/npu_rag_mcp/embeddings.py`: `EmbeddingService.for_workspace()` возвращает
   query-only сервис с общими `client`/`tokenizer`; в query-only режиме из sidecar читается
-  только заголовок (`count`), без загрузки всех fp16-строк в память.
+  только заголовок (`count`), без загрузки всех fp16-строк в память. Добавлен
+  `vector_identity()` (модель, dim, версия и число векторов без токенизации/HTTP); при
+  несовместимой версии meta/sidecar query-only `count` сбрасывается в 0.
 - `server/npu_rag_mcp/search.py`:
   - `WorkspaceSource` + `_do_search_multi()`: BM25 (AND + добор OR) по каждому workspace,
     векторные кандидаты через его sidecar; при недоступности вектора в одном workspace
     остальные продолжают работать, а причина выводится `note:`;
+  - preflight-совместимость: перед `emb.search_vectors()` модель/dim и версия sidecar
+    чужого workspace сравниваются с основным через `vector_identity()`; при несовпадении
+    (`model mismatch` / `sidecar version mismatch`) или `count == 0` лишняя токенизация и
+    HTTP `/search` не выполняются, workspace получает `note:` и участвует только в BM25;
   - `rrf_fuse_multi()`: единая RRF-карта с ключами `(source_index, chunk_id)` — локальные
     SQLite id чанков из разных workspace не сталкиваются; ранги считаются внутри каждого
     workspace (BM25 и vector), поэтому выдача не перекошена размером корпуса;
@@ -1274,9 +1280,10 @@ Qwen3-Reranker-0.6B` (общий `hw_context`), MCP-код запускался 
   - при гибридном сбое всех векторов — round-robin лексический merge; формат выдачи с
     `extra_workspaces`: заголовок `workspaces=N (label, ...)`, префикс `[label]` у сниппетов,
     `note:` для пропущенных workspace; без `extra_workspaces` вывод не изменился.
-- **Проверки:** `unittest discover -s tests` — **93/93 OK** (добавлены
+- **Проверки:** `unittest discover -s tests` — **94/94 OK** (добавлены
   `tests/test_multi_workspace.py`: namespaced RRF, лексический merge с совпадающими
   локальными id, path-фильтр и notes, общий RRF+один реранк со stub-эмбеддерами,
-  частичный отказ вектора, обработка MCP `extra_workspaces` — дубликаты/текущий/нет
-  индекса/нет каталога/лимит/валидация; тест query-only `for_workspace` с общим
-  tokenizer и отсутствующим sidecar; обновлён smoke-тест схемы и ошибок MCP).
+  частичный отказ вектора, preflight model/version mismatch без вызова `/search`,
+  обработка MCP `extra_workspaces` — дубликаты/текущий/нет индекса/нет каталога/лимит/
+  валидация; тест query-only `for_workspace` с общим tokenizer, `vector_identity()` и
+  отсутствующим sidecar; обновлён smoke-тест схемы и ошибок MCP).

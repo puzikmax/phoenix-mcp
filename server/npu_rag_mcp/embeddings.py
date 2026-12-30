@@ -252,6 +252,8 @@ class EmbeddingService:
         self._meta_dim = self._dim
         self._vectors = {}
         if not self._model_name or self._dim <= 0 or self._meta_version != vectors.VERSION:
+            if self._query_only:
+                self._meta_count = 0
             return
         if self._query_only:
             # Extra-workspace search only needs the vector count; the daemon
@@ -510,6 +512,17 @@ class EmbeddingService:
             self._current = ""
 
     # -- query path -------------------------------------------------------
+
+    def vector_identity(self) -> dict[str, Any]:
+        """Model/dim/sidecar version/count without tokenizing or HTTP."""
+        with self._lock:
+            self._load_state_locked()
+            return {
+                "model": self._model_name,
+                "dim": self._dim,
+                "version": self._meta_version,
+                "count": self._meta_count if self._query_only else len(self._vectors),
+            }
 
     def coverage(self) -> tuple[int, int]:
         """(embedded chunks, total chunks)."""

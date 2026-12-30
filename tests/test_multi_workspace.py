@@ -224,6 +224,100 @@ class MultiWorkspaceSearchTests(unittest.TestCase):
         self.assertTrue(any(doc.startswith("alpha_ws\n") for doc in docs), docs)
         self.assertTrue(any(doc.startswith("beta_ws\n") for doc in docs), docs)
 
+    def test_preflight_skips_incompatible_extra_without_search_call(self) -> None:
+        id_a = _chunk_id(self.store_a, "src/alpha.py")
+
+        class PrimaryStub:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def activate(self) -> None:
+                pass
+
+            def coverage(self) -> tuple[int, int]:
+                return (1, 1)
+
+            def vector_identity(self) -> dict:
+                return {
+                    "model": "Qwen3-Embedding-0.6B",
+                    "dim": 1024,
+                    "version": 1,
+                    "count": 1,
+                }
+
+            def search_vectors(self, query, k, path_filter=None):
+                self.calls += 1
+                return {
+                    "ok": True,
+                    "hits": [{"id": id_a, "score": 0.9}],
+                    "model": "Qwen3-Embedding-0.6B",
+                    "dim": 1024,
+                    "count": 1,
+                    "timings": {},
+                }
+
+        class IncompatibleExtra:
+            def __init__(self, info: dict) -> None:
+                self.info = info
+                self.calls = 0
+
+            def activate(self) -> None:
+                pass
+
+            def coverage(self) -> tuple[int, int]:
+                return (1, 1)
+
+            def vector_identity(self) -> dict:
+                return dict(self.info)
+
+            def search_vectors(self, query, k, path_filter=None):
+                self.calls += 1
+                raise AssertionError("incompatible extra must not be searched")
+
+        primary = PrimaryStub()
+        wrong_model = IncompatibleExtra(
+            {"model": "multilingual-e5-small", "dim": 384, "version": 1, "count": 1}
+        )
+        with mock.patch.dict(os.environ, {"NPU_RAG_RERANK": "0"}):
+            out = do_search(
+                self.store_a,
+                self.indexer_a,
+                "crossprojtoken",
+                k=4,
+                embedder=primary,
+                extra_sources=[
+                    WorkspaceSource(
+                        root=self.ws_b, store=self.store_b, embedder=wrong_model
+                    )
+                ],
+            )
+        self.assertIn("model mismatch", out)
+        self.assertIn("workspace=multilingual-e5-small (384d)", out)
+        self.assertEqual(wrong_model.calls, 0)
+        self.assertEqual(primary.calls, 1)
+        self.assertIn("[alpha_ws] src/alpha.py", out)
+        self.assertIn("[beta_ws] src/beta.py", out)
+
+        wrong_version = IncompatibleExtra(
+            {"model": "Qwen3-Embedding-0.6B", "dim": 1024, "version": 999, "count": 1}
+        )
+        with mock.patch.dict(os.environ, {"NPU_RAG_RERANK": "0"}):
+            out2 = do_search(
+                self.store_a,
+                self.indexer_a,
+                "crossprojtoken",
+                k=4,
+                embedder=primary,
+                extra_sources=[
+                    WorkspaceSource(
+                        root=self.ws_b, store=self.store_b, embedder=wrong_version
+                    )
+                ],
+            )
+        self.assertIn("sidecar version mismatch", out2)
+        self.assertEqual(wrong_version.calls, 0)
+        self.assertIn("[beta_ws] src/beta.py", out2)
+
     def test_hybrid_survives_vector_error_in_one_workspace(self) -> None:
         id_a = _chunk_id(self.store_a, "src/alpha.py")
 

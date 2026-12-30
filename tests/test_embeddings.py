@@ -470,6 +470,11 @@ class EmbeddingServiceTests(EmbeddingFixture):
             extra_total = extra_store.stats()["chunks"]
             query_only = self.service.for_workspace(extra_store, extra_root)
             self.assertEqual(query_only.coverage(), (extra_total, extra_total))
+            identity = query_only.vector_identity()
+            self.assertEqual(identity["model"], "multilingual-e5-small")
+            self.assertEqual(identity["dim"], 384)
+            self.assertEqual(identity["version"], vectors.VERSION)
+            self.assertEqual(identity["count"], extra_total)
             before = len(self.tokenizer.calls)
             res = query_only.search_vectors("gamma epsilon", k=2)
             self.assertTrue(res["ok"], res)
@@ -488,6 +493,7 @@ class EmbeddingServiceTests(EmbeddingFixture):
             self.assertFalse(res_missing["ok"])
             self.assertEqual(res_missing["error"], "no vectors yet")
             self.assertEqual(query_only_missing.coverage(), (0, extra_total))
+            self.assertEqual(query_only_missing.vector_identity()["count"], 0)
         finally:
             indexer.stop()
             extra_store.close()

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import config
+from . import config, vectors
 from .chunker import extract_terms
 from .embeddings import chunk_rerank_text
 from .indexer import Indexer
@@ -632,6 +632,24 @@ def _rerank_suffix(info: dict[str, Any] | None) -> str:
     return ""
 
 
+def _vector_identity(embedder: Any) -> dict[str, Any]:
+    fn = getattr(embedder, "vector_identity", None)
+    if not callable(fn):
+        return {}
+    try:
+        info = fn()
+    except Exception:  # noqa: BLE001 - preflight must never break search
+        return {}
+    return info if isinstance(info, dict) else {}
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _do_search_multi(
     *,
     query: str,
@@ -671,6 +689,7 @@ def _do_search_multi(
 
     vecs: list[dict[str, Any]] = []
     any_vec_ok = False
+    primary_identity = _vector_identity(sources[0].embedder)
     for i, source in enumerate(sources):
         emb = source.embedder
         if emb is None:
@@ -684,6 +703,55 @@ def _do_search_multi(
                 }
             )
             continue
+        # Preflight extra workspaces against the primary model/version so an
+        # obviously incompatible sidecar never costs tokenization + HTTP 400.
+        if i > 0 and primary_identity:
+            info = _vector_identity(emb)
+            if info:
+                pmodel = str(primary_identity.get("model") or "")
+                p_dim = _safe_int(primary_identity.get("dim"))
+                pmver = _safe_int(primary_identity.get("version"))
+                emodel = str(info.get("model") or "")
+                e_dim = _safe_int(info.get("dim"))
+                ever = _safe_int(info.get("version"))
+                err = ""
+                if pmodel and p_dim > 0 and (emodel != pmodel or e_dim != p_dim):
+                    err = (
+                        f"model mismatch: workspace={emodel or '?'} ({e_dim}d), "
+                        f"primary={pmodel} ({p_dim}d)"
+                    )
+                elif ever != vectors.VERSION or (pmver and pmver != ever):
+                    err = (
+                        f"sidecar version mismatch: workspace={ever}, "
+                        f"primary={pmver or vectors.VERSION}"
+                    )
+                if err:
+                    vecs.append(
+                        {
+                            "ok": False,
+                            "hits": [],
+                            "error": err,
+                            "model": emodel,
+                            "dim": e_dim,
+                            "count": 0,
+                        }
+                    )
+                    all_notes.append(
+                        f"{labels[i]}: vector unavailable ({_short(err, 80)})"
+                    )
+                    continue
+                if _safe_int(info.get("count")) <= 0:
+                    vecs.append(
+                        {
+                            "ok": False,
+                            "hits": [],
+                            "error": "no vectors yet",
+                            "model": emodel,
+                            "dim": e_dim,
+                            "count": 0,
+                        }
+                    )
+                    continue
         try:
             vec = emb.search_vectors(query, k=cand_k, path_filter=path_filter)
         except Exception as exc:  # noqa: BLE001

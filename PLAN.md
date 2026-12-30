@@ -3,7 +3,7 @@
 > Локальный RAG для OpenCode: эмбеддинги и реранкер на AMD Phoenix NPU (XDNA1 / AIE2),
 > движок и кернелы — в этом репозитории (`phoenix-mcp`).
 >
-> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`).
+> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.17) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг и кросс-проектный поиск.
 > Этап 2.1 реализован: кернел `engine/kernels/gemm_i8_batched.py` (m=64,n=32,k=64) проверен
 > strict-верификацией на всех формах e5-small (M=64/256/512), замеры в `docs/RESULTS.md`.
 > Этап 2.2 (базовая часть) реализован: единый PDI-кернел `engine/kernels/gemm_i8_unified.py`
@@ -42,8 +42,28 @@
 > модель/инструкция/max_tokens/bucket/query/хэш текста документа, LRU-лимит записей),
 > батчевый ранний выход реранка (`NPU_RAG_RERANK_BATCH=8`, пороги уверенности top-1),
 > мягкое усечение пар 257..288→256 токенов в `tokenizer_helper` (2 пары в один M=512,
-> суффикс и query сохраняются). 54 теста OK; C++-часть (attention microkernel после
-> профилирования, double-buffered BO для батчей) и SmoothQuant оставлены следующими ветками.
+> суффикс и query сохраняются). 54 теста OK.
+> Этап 2.8 реализован: единый параметрический `gemm_i8_unified.py --preset` (qwen3-файл
+> удалён), v2 (RTP + BM=4) для e5-small с per-column геометрией, `ctrl_ty` 32→8 int32,
+> параллельная сборка 12 режимов; strict exact 24/24 на пресет, e5 xclbin 227→81 КБ.
+> Этапы 2.9–2.13 реализованы в C++ движке: асинхронные слоты BO и double-buffer pipeline
+> (`/rerank` 20×512 −25.6%, host скрыт под NPU), исправления async-учёта, zero-copy вход,
+> online softmax, AVX2 RoPE/decoding BF16, защита safetensors от переполнений, `/search`
+> с min-heap top-k (`kMaxK=256`) и параллельным сканом sidecar (10k/50k векторов 2.07×/3.92×).
+> Этап 2.14 (MCP-часть) реализован: упаковка пар реранка «длинная+короткая», пакетный
+> prefetch кэша и ранний выход, сужение пула RRF при согласованном top-1, запись sidecar
+> раз в 4 батча/~2 с с финальным flush. 63 теста OK.
+> Этап 2.15 (MCP-часть) реализован: live-reindex изменённых/удалённых файлов перед
+> `rag_search` (`git status --porcelain`, таймаут 80 мс, cooldown 0.5 с, до 3 синхронных
+> файлов, больший change-set — фоновому воркеру), LRU-кэш реранкера 10k. 71 тест OK.
+> Этап 2.16 (MCP-часть) реализован: структурный чанкинг с полной иерархией символов
+> (`Class.method`, `ns::Class::Method`, Markdown `Title > Section`, до 3 символов через
+> ` | `), отсечение ложных символов C/C++/JS/TS/Rust. 84 теста OK.
+> Этап 2.17 (MCP-часть) реализован: кросс-проектный поиск `rag_search.extra_workspaces`
+> (общий RRF с ключом `(workspace, chunk_id)` и один общий rerank, метки `[workspace]`,
+> preflight-проверка model/dim/версии sidecar, `note:` для пропущенных путей). **94 теста OK**;
+> дальнейшие идеи (AVX-512/attention microkernel, SmoothQuant, контекст >512, NPU-attention,
+> live-reindex для extra-workspaces) — вне текущего объёма.
 
 ## Зафиксированные решения
 
@@ -92,7 +112,7 @@ npu-encoder.exe (C++, один общий демон)
    └─ кернел: единый PDI (xclbin) + 12 per-mode instr streams (6-буферный ABI)
 ```
 
-- MCP-сервер лёгкий и запускается на каждый проект (OpenCode запускает локальный MCP per-directory).
+- MCP-сервер лёгкий и запускается на каждый проект (OpenCode запускает локальный MCP per-directory); другие уже проиндексированные проекты можно подключить к одному `rag_search` через `extra_workspaces` (общий RRF + rerank, временные query-only сервисы без собственного tokenizer/воркера).
 - Тяжёлый демон один на машину: MCP поднимает его при первом запросе (lock на фиксированный порт), несколько проектов переиспользуют один процесс и одну загруженную модель.
 - Пока демона нет, MCP полностью работоспособен в лексическом режиме.
 
@@ -124,7 +144,7 @@ phoenix-mcp/
 
 | Инструмент | Аргументы | Поведение |
 |---|---|---|
-| `rag_search` | `query: str`, `k: int = 8`, `path: str?` | BM25-поиск; компактные сниппеты `path:start-end (score)`, лимит на чанк/выдачу |
+| `rag_search` | `query: str`, `k: int = 8`, `path: str?`, `extra_workspaces: list[str]?` | Гибридный поиск: BM25 + vector (RRF) → rerank, сниппеты `path:start-end`; с `extra_workspaces` — общий RRF и один rerank по нескольким уже проиндексированным workspace с метками `[workspace]` |
 | `rag_index` | `paths: list[str]?`, `force: bool = false` | Запускает фоновую инкрементальную переиндексацию, отвечает сразу |
 | `rag_status` | — | Файлы/чанки/прогресс/устаревшие файлы/статус движка (этап 2) |
 
@@ -132,12 +152,12 @@ phoenix-mcp/
 
 ### Индексация и чанкинг
 
-- Обход: `git ls-files --cached --other --exclude-standard` при наличии git, иначе обход с игнором `.git`, `node_modules`, `build`, `target`, `dist`, `venv`, `.venv`, `__pycache__`.
-- Пропуск бинарников (NUL-байт), файлов больше лимита (по умолчанию 1 МБ), генератов.
-- Чанк: окно ~80 строк, overlap ~15 строк; заголовок чанка: путь, диапазон строк, эвристика символа (`def/class/fn/func/struct/interface/...`).
-- Для FTS5 индексируется нормализованный текст: split camelCase/snake_case, токены пути и имени файла.
-- Инкрементальность: сравнение `mtime_ns` + `size`; изменённые/удалённые файлы переиндексируются в транзакции.
-- Хранилище: `%LOCALAPPDATA%\npu-rag\<hash workspace>\index.sqlite` (env `NPU_RAG_HOME` для переопределения). Репозиторий не засоряется.
+- Обход: `git ls-files --cached --others --exclude-standard` при наличии git, иначе обход с игнором `.git`, `node_modules`, `third_party`, `build`, `target`, `dist`, `bin`, `out`, `venv`, `.venv`, `__pycache__`.
+- Пропуск бинарников (NUL-байт), файлов больше лимита (по умолчанию 1 МБ), генератов, lock-файлов.
+- Чанк: окно ~80 строк, overlap ~15 строк, границы по пустым строкам/символам/закрытию блока; заголовок — полная иерархия символов (`Class.method`, `ns::Class::Method`, Markdown `Title > Section`; до 3 верхнеуровневых символов через ` | ` в пределах 240 символов).
+- Для FTS5 индексируется нормализованный текст: split camelCase/snake_case, токены пути/имени файла/символа.
+- Инкрементальность: сравнение `mtime_ns` + `size`; изменённые/удалённые файлы переиндексируются в транзакции. Перед `rag_search` — best-effort live-reindex по `git status --porcelain` (1–3 файла синхронно, больший change-set — фоновому воркеру, `NPU_RAG_LIVE_REINDEX=0` отключает).
+- Хранилище: `%LOCALAPPDATA%\npu-rag\indexes\<hash workspace>\index.sqlite` + `vectors.bin` (env `NPU_RAG_HOME` для переопределения). Домашний каталог и корень диска как workspace отвергаются; репозиторий не засоряется.
 
 ### Поиск (этап 1)
 
@@ -240,11 +260,14 @@ phoenix-mcp/
    - реранк топ-20 кандидатов → топ-8 (`NPU_RAG_RERANK_TOP=20`, `NPU_RAG_RERANK_MAX_TOKENS=512`; 256 — быстрый режим); общий `hw_context` с Qwen3-Embedding-0.6B (`npu_contexts=1`); с 2.7 — кэш скоров в SQLite, батчевый ранний выход и bucket-упаковка 257..288→256;
    - реранкер не выбирается как модель эмбеддингов (`RERANKER_SPECS` отдельно, движок отвергает CrossEncoder-каталог как `--model-dir`).
 
-### Интеграция с MCP (этапы 2.4–2.5 — сделано)
+### Интеграция с MCP (этапы 2.4–2.7, 2.14–2.17 — сделано)
 
-- Векторы хранятся в sidecar `vectors.bin` + метаданные `embed_*` в SQLite `meta`; `rag_index`/скан/первый запрос будят фоновый воркер, который считает эмбеддинги чанков через демон (батчами, с атомарным обновлением sidecar; удалённые чанки прунятся).
+- Векторы хранятся в sidecar `vectors.bin` + метаданные `embed_*` в SQLite `meta`; `rag_index`/скан/первый запрос будят фоновый воркер, который считает эмбеддинги чанков через демон (батчами, с атомарным обновлением sidecar; удалённые чанки прунятся; запись sidecar не чаще раза в 4 батча/~2 с с финальным flush).
 - При недоступном демоне индекс остаётся лексическим; эмбеддинги досчитываются позже (retry/backoff), `rag_status` показывает покрытие/фазу/статистику/статус движка.
 - `rag_search`: BM25-кандидаты (AND+OR пул) + векторные кандидаты (через `POST /search` демона, AVX2-cosine по mmap-матрице, для `path`-фильтра k до 256) → RRF (`k=60`) → `POST /rerank` (пул ≥ `max(k,20)`, сортировка по score) → выдача; при сбое/смене модели — лексический fallback, при отсутствии/ошибке реранкера — порядок RRF с причиной в заголовке.
+- Этап 2.14: пары реранка отправляются в порядке «длинная+короткая» для упаковки в M=512; кэш скора читается пакетно до NPU и при уверенном top-1 ранний выход срабатывает без NPU; пул сужается до `min(pool, max(k, 6))` при совпадении BM25#1 и vector#1 с отрывом ≥0.12.
+- Этап 2.15: live-reindex изменённых/удалённых файлов перед поиском (`NPU_RAG_LIVE_REINDEX*`), LRU-кэш реранкера `NPU_RAG_RERANK_CACHE_MAX=10000`, prune после вставок и фонового скана.
+- Этап 2.17: `rag_search.extra_workspaces` (до `MAX_EXTRA_WORKSPACES=8`) — дополнительные уже проиндексированные workspace открываются только на чтение (query-only `EmbeddingService.for_workspace` с общим tokenizer/клиентом, sidecar читается по заголовку), затем общий RRF с ключами `(source_index, chunk_id)`, один общий `POST /rerank` (в документ добавляется метка workspace), выдача с `[workspace]` и заметками `note:`; preflight сверяет model/dim/версию sidecar, несовместимый workspace идёт только в BM25; live-reindex для чужих workspace не запускается.
 - Модель/версия и dim индекса хранятся в метаданных; смена модели/версии → сброс sidecar и re-embed всех чанков.
 
 ### Критерии готовности этапа 2
@@ -281,4 +304,9 @@ phoenix-mcp/
 5. Этап 2.4: интеграция эмбеддингов в MCP (гибридный поиск) — **сделан** (`/search`, sidecar, RRF, автостарт, `verify_mcp_hybrid.py` PASS для e5 и Qwen3).
 6. Этап 2.5: оптимизация host-части Qwen3 (AVX2 + ThreadPool) и `Qwen3-Reranker-0.6B` + реранк-стадия в `rag_search` — **сделан** (`verify_reranker.py`, `verify_mcp_rerank.py` PASS, замеры в `docs/RESULTS.md`; 46 тестов OK).
 7. Этап 2.6: ускорение реранка (кернел v2 с динамическим RTP/BM=4 + второй раунд host-оптимизаций) — **сделан** (strict exact `ones`+`full`, `max_abs_diff=0`; `/rerank` 20×512 6.52→5.33 с, MCP roundtrip −20.6%; все verify-скрипты и 46 тестов PASS; замеры в `docs/RESULTS.md`).
-8. Этап 2.7: MCP-ускорение реранка без C++/NPU — **сделан** (кэш скоров `rerank_cache`, батчевый ранний выход, bucket-усечение 257..288→256; 54 теста OK; замеры в `docs/RESULTS.md`). C++-часть (attention, double-buffered BO) и SmoothQuant — следующие ветки после профилирования/калибровки.
+8. Этап 2.7: MCP-ускорение реранка без C++/NPU — **сделан** (кэш скоров `rerank_cache`, батчевый ранний выход, bucket-усечение 257..288→256; 54 теста OK; замеры в `docs/RESULTS.md`).
+9. Этап 2.8: ревью кернелов — **сделан** (единый параметрический кернел `--preset`, v2 для e5, параллельная сборка; strict exact 24/24).
+10. Этапы 2.9–2.13: C++ движок — **сделаны** (async double-buffer BO и pipeline, zero-copy/online softmax/AVX2 RoPE/BF16, safetensors overflow, min-heap `/search`, параллельный скан sidecar).
+11. Этапы 2.14–2.15: MCP-оптимизации — **сделаны** (упаковка/prefetch реранка, сужение пула, throttle sidecar; live-reindex перед поиском, LRU-кэш 10k).
+12. Этап 2.16: структурный чанкинг — **сделан** (полная цепочка символов, ` | `-списки до 3 символов, отсечение ложных символов).
+13. Этап 2.17: кросс-проектный поиск — **сделан** (`rag_search.extra_workspaces`, общий RRF + rerank, preflight model/dim/версии sidecar, метки `[workspace]`; 94 теста OK).

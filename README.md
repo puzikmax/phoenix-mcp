@@ -45,16 +45,38 @@
   (qwen3-файл удалён), v2 (RTP + BM=4) для e5-small с per-column геометрией, `ctrl_ty`
   32→8 int32, без лишних `wait=True`, параллельная сборка 12 режимов (6 потоков, ~5.5–6 с);
   strict exact 24/24 на пресет, e5 xclbin 227→81 КБ, M=512 слой −13%.
+- **Этап 2.9 готов** — асинхронные слоты BO (2 слота) и double-buffer pipeline в Qwen3:
+  NPU-группа перекрывается с CPU-эпилогом/attention; `/rerank` 20×512 5.33→3.98 с
+  (−25.6%), host-часть скрыта под NPU.
+- **Этап 2.10 готов** — исправления async-учёта (`seq` только после `run.start()`,
+  переиспользование `xrt::run`), zero-copy буфер активаций, online softmax в attention,
+  AVX2 RoPE; `verify_qwen3.py`/`verify_reranker.py` — PASS.
+- **Этап 2.11 готов** — `/search`: min-heap top-k O(k) вместо копии всех хитов, `kMaxK=256`,
+  чистка мёртвого кода.
+- **Этап 2.12 готов** — AVX2-декодирование BF16, защита парсера safetensors от переполнения
+  размерностей.
+- **Этап 2.13 готов** — параллельный `/search` на больших sidecar (≥4096 векторов, до 8
+  потоков): 10k векторов 4.69→2.27 мс, 50k 22.0→5.61 мс.
+- **Этап 2.14 (MCP-часть) готов** — упаковка пар реранка «длинная+короткая», пакетный
+  prefetch кэша и ранний выход при уверенном top-1, сужение пула RRF, запись sidecar раз в
+  4 батча/~2 с с финальным flush.
+- **Этап 2.15 (MCP-часть) готов** — live-reindex изменённых/удалённых файлов перед
+  `rag_search` по `git status --porcelain` (таймаут 80 мс, cooldown 0.5 с, до 3 синхронных
+  файлов, больший change-set — фоновому воркеру), LRU-кэш реранкера 10k.
+- **Этап 2.16 (MCP-часть) готов** — структурный чанкинг с полной иерархией символов
+  (`Class.method`, `ns::Class::Method`, Markdown `Title > Section`, до 3 символов через
+  ` | `), отсечение ложных символов в C/C++/JS/TS/Rust.
 - **Этап 2.17 (MCP-часть) готов** — кросс-проектный поиск: `rag_search` принимает
   `extra_workspaces` (пути уже проиндексированных репозиториев) и ищет сразу по нескольким
   workspace с общим RRF и одним общим реранком; результаты помечаются `[workspace]`,
-  невалидные/непроиндексированные/дублирующие пути пропускаются с `note:`; 94 теста OK.
+  несовместимые model/dim/версия sidecar отсекаются preflight-проверкой (workspace остаётся
+  в BM25 с `note:`), невалидные/непроиндексированные/дублирующие пути пропускаются с
+  `note:`; 94 теста OK.
 - **Самодостаточность:** движок собирается и работает без соседнего репозитория `../npu`
   (XRT-заголовки/библиотека/DLL и рантайм `npu_xdna_bridge` вендорены в `engine/third_party/`).
-- Все подэтапы 2.1–2.7 (MCP-часть) закрыты; дальнейшие идеи (C++-оптимизация attention
-  после микро-профилирования, double-buffered BO для батчей, SmoothQuant-подобное
-  сглаживание активаций, длинный контекст >512, NPU-attention) — вне текущего объёма
-  (см. [PLAN.md](PLAN.md)).
+- Все подэтапы 2.1–2.17 закрыты; дальнейшие идеи (C++-оптимизация attention/AVX-512,
+  SmoothQuant-подобное сглаживание активаций, длинный контекст >512, NPU-attention,
+  live-reindex для чужих workspace) — вне текущего объёма (см. [PLAN.md](PLAN.md)).
 
 ## Структура
 
@@ -63,15 +85,15 @@ phoenix-mcp/
   PLAN.md                      # полный план (этапы 1 и 2, верификация, риски)
   server/npu_rag_mcp/
     __main__.py                # точка входа MCP stdio
-    mcp.py                     # JSON-RPC (legacy): initialize, tools/list, tools/call
-    chunker.py                 # чанкинг, эвристика символов, нормализация camelCase
-    store.py                   # SQLite: files, chunks, FTS5, BM25, meta (embed_*)
+    mcp.py                     # JSON-RPC (legacy): initialize, tools/list, tools/call, extra_workspaces
+    chunker.py                 # чанкинг, иерархия символов, нормализация camelCase
+    store.py                   # SQLite: files, chunks, FTS5, BM25, rerank_cache, meta (embed_*)
     vectors.py                 # sidecar vectors.bin (NPUVEC1): fp16-строки + chunk ids
-    embeddings.py              # EmbeddingService: фоновый бэкфилл, sync модели, /search, /rerank
+    embeddings.py              # EmbeddingService: фоновый бэкфилл, sync модели, /search, /rerank, for_workspace
     engine_client.py           # HTTP-клиент npu-encoder + lock + автостарт демона (+reranker флаги)
     tokenizer_client.py        # обёртка над persistent tokenizer helper (stdio JSON-lines)
-    indexer.py                 # обход workspace, фоновая инкрементальная индексация
-    search.py                  # BM25 + vector RRF + rerank, сниппеты, fallback, форматирование
+    indexer.py                 # обход workspace, инкрементальная индексация, live-reindex для поиска
+    search.py                  # BM25 + vector RRF + rerank, кросс-workspace поиск, сниппеты, fallback
     config.py                  # пути, лимиты, env, реестры моделей (MODEL_SPECS / RERANKER_SPECS)
   server/tokenizer_helper.py   # helper на fastflow Python: tokenizers (embed + rerank-шаблон)
   engine/                      # C++ движок и AIE2-кернелы (этап 2)
@@ -549,15 +571,26 @@ cd <repo>
 & "$HOME\fastflow\Scripts\python.exe" -m unittest discover -s tests -v
 ```
 
-46 тестов: нормализация/чанкинг, инкрементальность и path-фильтр, игнор каталогов/бинарников,
-sidecar `vectors.bin` (формат/валидация/roundtrip), `EmbeddingService` с fake engine/tokenizer
-(бэкфилл, sidecar+meta, RRF, path-фильтр, смена модели → re-embed, прунинг, лексический
-fallback и восстановление), реранк-сервис и поиск (`RerankServiceTests`, `SearchRerankTests`:
-сортировка по score, fallback на RRF/BM25, ошибки, path-фильтр), шаблон/усечение реранкера
-(`tests/test_rerank.py`), разделение реестров моделей (реранкер нельзя выбрать как
-эмбеддинг), флаги запуска демона (`--reranker-dir`/`--no-reranker`), smoke MCP-процесса
-over stdio (initialize → tools/list → rag_status/rag_index/rag_search → не-ASCII на
-cp1251-консоли → ошибки инструментов; с `NPU_RAG_EMBED=0`, чтобы не поднимать реальный демон).
+94 теста:
+- `tests/test_chunker.py` — нормализация/чанкинг, иерархия символов (Python/indentation,
+  C/C++/Allman/operator, JS/TS, Rust, Markdown, многострочные сигнатуры/вызовы, списки
+  символов через ` | `), границы блоков;
+- `tests/test_store_search.py` — индекс/поиск, инкрементальность, path-фильтр, игнор
+  каталогов/бинарников, live-reindex modify/delete, парсинг/timeout `git status`, LRU-кэш
+  реранкера и prune;
+- `tests/test_vectors.py` — sidecar `vectors.bin` (формат/валидация/roundtrip);
+- `tests/test_embeddings.py` — `EmbeddingService` с fake engine/tokenizer (бэкфилл,
+  sidecar+meta, RRF, path-фильтр, смена модели → re-embed, прунинг, лексический fallback и
+  восстановление, упаковка реранка, prefetch кэша, `for_workspace()`/`vector_identity()`);
+- `tests/test_rerank.py` — реранк-сервис и поиск (`RerankServiceTests`, `SearchRerankTests`:
+  сортировка по score, fallback на RRF/BM25, ошибки, path-фильтр, шаблон/усечение реранкера,
+  разделение `MODEL_SPECS`/`RERANKER_SPECS`, флаги запуска демона);
+- `tests/test_multi_workspace.py` — namespaced RRF, лексический merge, path-фильтр и notes,
+  общий RRF+один реранк, preflight model/version mismatch, MCP `extra_workspaces`
+  (дубликаты/текущий/нет индекса/лимит/валидация);
+- `tests/test_mcp_smoke.py` — smoke MCP-процесса over stdio (initialize → tools/list →
+  rag_status/rag_index/rag_search → не-ASCII на cp1251-консоли → ошибки инструментов,
+  включая валидацию `extra_workspaces`; с `NPU_RAG_EMBED=0`, чтобы не поднимать реальный демон).
 
 ## Проверено на репозитории `npu`
 
@@ -573,10 +606,14 @@ cp1251-консоли → ошибки инструментов; с `NPU_RAG_EMB
   `NPU_RAG_RERANK=0` (только RRF), `NPU_RAG_RERANK_TOP` меньше 20 или
   `NPU_RAG_RERANK_MAX_TOKENS=256` (20×256 ≈ 2.5 с). При отсутствии каталога/ошибке
   реранкера поиск не ломается — выдача RRF с `rerank unavailable: …` в заголовке.
-- Один workspace на процесс MCP; кросс-проектный поиск не поддерживается. Демон один на
-  машину и обслуживает одну модель эмбеддингов (по умолчанию Qwen3-Embedding-0.6B) и один
-  реранкер; разные workspace с разными `NPU_RAG_EMBED_MODEL` будут переключать модель и
-  переэмбеддивать sidecar. `e5-small` + реранкер занимает 2 `hw_context`, Qwen3 + реранкер — 1.
+- Основной режим — один workspace на процесс MCP; другие уже проиндексированные workspace
+  подключаются только явно через `rag_search.extra_workspaces` (до 8; live-reindex для них
+  не запускается, временные `Store`/query-only сервисы закрываются после поиска). Демон один
+  на машину и обслуживает одну модель эмбеддингов (по умолчанию Qwen3-Embedding-0.6B) и один
+  реранкер; extra-workspace с другой моделью/dim/версией sidecar отсекается preflight-проверкой
+  и участвует только в BM25 (`note:`), а разные основные workspace с разными
+  `NPU_RAG_EMBED_MODEL` будут переключать модель и переэмбеддивать sidecar. `e5-small` +
+  реранкер занимает 2 `hw_context`, Qwen3 + реранкер — 1.
 - Host-часть (`attention/нормы/эпилоги`) по-прежнему считается на CPU (fp32 + AVX2,
   постоянный `ThreadPool`, `NPU_RAG_THREADS`); после оптимизаций 2.5 и 2.6 long-doc 403
   токена — host ~102 мс / total ~315 мс (было 981/1206 мс), батч 12 mixed — host ~74 мс

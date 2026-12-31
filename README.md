@@ -99,7 +99,10 @@
   `/health`, tokenizer helper, покрытие эмбеддингов, sidecar, `engine.log`, место на диске);
   `rag_index rebuild=true` сбрасывает строки индекса и sidecar и переиндексирует всё заново;
   `rag_cleanup` удаляет осиротевшие индексы workspace (по умолчанию dry-run, `confirm=true` —
-  удаление); 153 теста OK.
+  удаление); навигационные инструменты `rag_outline` (карта символов файла/каталога/glob),
+  `rag_related` (соседние и похожие чанки вокруг `path:line`) и `rag_diff` (git-изменения и
+  расхождение диска с индексом, опциональный поиск только по изменённым файлам); 192 теста OK
+  (2 skipped).
 
 ## Структура
 
@@ -117,6 +120,12 @@ phoenix-mcp/
     tokenizer_client.py        # обёртка над persistent tokenizer helper (stdio JSON-lines)
     indexer.py                 # обход workspace, инкрементальная индексация, live-reindex для поиска
     search.py                  # BM25 + vector RRF + rerank, кросс-workspace поиск, сниппеты, fallback
+    outline.py                 # rag_outline: карта символов файлов/каталогов с диапазонами строк
+    related.py                 # rag_related: соседние и похожие чанки вокруг path:line
+    diff.py                    # rag_diff: git status/diff + расхождение диска с индексом, поиск по diff
+    usage.py                   # примерная оценка экономии токенов по JSONL вызовов MCP
+    cleanup.py                 # общий read-only детектор осиротевших индексов
+    doctor.py                  # read-only чек-лист OK/WARN/FAIL
     config.py                  # пути, лимиты, env, реестры моделей (MODEL_SPECS / RERANKER_SPECS)
   server/tokenizer_helper.py   # helper на fastflow Python: tokenizers (embed + rerank-шаблон)
   engine/                      # C++ движок и AIE2-кернелы (этап 2)
@@ -420,6 +429,9 @@ python tools\opencode_monitor.pyw --once
 | `rag_index` | `paths?` (файлы/папки от корня workspace), `force?`, `rebuild?` | Запускает фоновую инкрементальную переиндексацию (чанки + эмбеддинги), отвечает сразу; `rebuild=true` — сброс строк индекса и sidecar с полной переиндексацией workspace |
 | `rag_status` | — | Путь индекса, файлы/чанки, прогресс, покрытие эмбеддингов (модель/dim/векторы/фаза), sidecar, статус движка, конфиг реранкера и загружен ли он; при наличии осиротевших индексов — строка `orphan_indexes: N (X MB) · run rag_cleanup with confirm=true` (общий детектор с `rag_cleanup` и монитором); при наличии истории вызовов — строка `token_savings: ~N tokens (P%) · mcp=… vs baseline=…` (та же примерная оценка, что в мониторе) |
 | `rag_read` | `path` (относительно корня workspace), `start?`, `end?` (1-based, включительно) | Возвращает текст файла с номерами строк (`{i}: {line}`) и заголовком `rel:start-end · N lines · size bytes`; отказывает для путей вне workspace, бинарных файлов и файлов > 200 КБ; пустой файл — `(empty file)`; диапазон за пределами файла обрезается |
+| `rag_outline` | `path?` (файл или каталог), `glob?` (fnmatch путей), `max_files?` (1–100, по умолчанию 20), `max_symbols?` (1–500, по умолчанию 120) | Компактная карта символов на базе того же детектора, что и чанкер (классы/функции/структуры/заголовки Markdown; полная цепочка `Class.method` / `ns::Class::Method` / `Title > Section`) с диапазонами строк `L{start}-{end}` и текстом объявления; без `path` берёт проиндексированные файлы (с `glob`), бинарники и файлы > 1 МБ пропускает с пометкой; заголовок `rag_outline: N file(s) · M symbol(s)`; экономит контекст перед `rag_read` |
+| `rag_related` | `path` (файл в workspace), `line?` (1-based; по умолчанию первый чанк), `k?` (1–20, по умолчанию 6), `neighbors?` (0–10, по умолчанию 2), `mode?` (`hybrid`/`lexical`/`semantic`), `max_chars?` | Находит чанк индекса, содержащий `line` (или ближайший к ней), показывает исходный чанк, до `neighbors` соседних чанков того же файла до/после и до `k` похожих чанков из индекса (BM25 + опционально векторы → RRF, без самого источника и соседей); если файл ещё не проиндексирован — сообщение `no indexed chunks`; удобно для контекста вокруг `path:start-end` без `rag_read` |
+| `rag_diff` | `mode?` (`all`/`git`/`index`, по умолчанию `all`), `base?` (git ref, например `HEAD~1`), `query?`, `k?` (1–50, по умолчанию 10) | Показывает изменения: git worktree (`git status`, либо `git diff` от `base`, плюс untracked) и/или расхождение диска с индексом (`new`/`modified`/`deleted` по mtime/size и списку индексируемых файлов); с `query` ищет совпадения строк только по изменённым файлам на диске (case-insensitive, до `k` строк) — удобно для review и проверки, что индекс не устарел |
 | `rag_doctor` | — | Read-only чек-лист OK/WARN/FAIL: workspace, индекс, модель эмбеддингов и каталоги, статус движка (`/health`), tokenizer helper, покрытие эмбеддингов, sidecar, хвост `engine.log` на ошибки, место на диске; вердикт в первой строке |
 | `rag_cleanup` | `confirm?` (по умолчанию `false`) | Ищет осиротевшие индексы workspace в `%LOCALAPPDATA%\npu-rag\indexes\*` общим read-only детектором `cleanup.scan_orphans` (workspace из меты БД больше не существует; каталоги без БД/с пустой метой тоже считаются осиротевшими); по умолчанию dry-run — только список; `confirm=true` удаляет только осиротевшие каталоги; текущий workspace никогда не удаляется |
 
@@ -531,7 +543,8 @@ python tools\opencode_monitor.pyw --once
 - `protocol: "legacy"` — без пробного `server/discover` (2026-07-28), сервер реализует классический
   `initialize` + newline-delimited JSON-RPC;
 - в Code Mode инструменты доступны как `tools.npu_rag.rag_search(...)`, `rag_index`,
-  `rag_status`, `rag_read`, `rag_doctor`, `rag_cleanup`;
+  `rag_status`, `rag_read`, `rag_outline`, `rag_related`, `rag_diff`, `rag_doctor`,
+  `rag_cleanup`;
 - конфиг применяется без перезапуска OpenCode; проверка подключения — `opencode mcp list`.
 
 Пример вывода `rag_search` (гибридный режим + реранк):
@@ -641,14 +654,19 @@ cd <repo>
 - `tests/test_smoothquant.py` — формат `smoothquant.bin` (magic/header/размер/порядок
   BF16-векторов) и roundtrip BF16 (пропускается без numpy);
 - `tests/test_mcp_smoke.py` — smoke MCP-процесса over stdio (initialize → tools/list →
-  rag_status/rag_index/rag_search → не-ASCII на cp1251-консоли → ошибки инструментов,
-  включая валидацию `extra_workspaces`; с `NPU_RAG_EMBED=0`, чтобы не поднимать реальный демон);
+  rag_status/rag_index/rag_search → rag_read/rag_outline/rag_related/rag_diff → не-ASCII на
+  cp1251-консоли → ошибки инструментов, включая валидацию `extra_workspaces`; с
+  `NPU_RAG_EMBED=0`, чтобы не поднимать реальный демон);
 - `tests/test_search_params.py` — параметры `rag_search`: `mode` (lexical/semantic/hybrid,
   fallback semantic→BM25), `glob`, `max_chars`, `min_score` (валидация и отсечка);
 - `tests/test_diversity.py` — diversity-кап `DIVERSITY_MAX_PER_FILE`: unit (жадный перенос
   излишка в хвост, ничего не теряется) и интеграционный (cap=0 vs cap=3 через monkeypatch);
 - `tests/test_read.py` — `rag_read`: полный файл, диапазон строк, обрезка за EOF, пустой файл,
   отказ вне workspace (containment), бинарники, лимит размера;
+- `tests/test_navigation.py` — `rag_outline` (символы/диапазоны, Markdown-цепочка, каталог/glob,
+  лимиты, пропуск бинарников), `rag_related` (соседи/похожие чанки, fallback строки вне файла,
+  неиндексированный файл, валидация) и `rag_diff` (git worktree и `git diff` от `base`,
+  расхождение диска с индексом, поиск только по изменённым файлам);
 - `tests/test_npuignore.py` — `IgnoreRules` (gitignore-синтаксис: `*`/`**`/`?`, `/`-якорь,
   каталоги, `!`-исключения, reload при изменении/удалении) и исключение из индексации +
   удаление игнорируемых файлов из индекса при live-reindex;

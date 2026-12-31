@@ -584,6 +584,38 @@ def _chunk_symbol_text(
     return _CHUNK_SYMBOL_SEP.join(parts)
 
 
+def outline_symbols(text: str, lang: str = "text") -> list[dict[str, object]]:
+    """Return a compact symbol outline (line ranges + full chain + declaration).
+
+    Uses the same symbol detection as chunking; nested symbols are included and
+    each symbol's range ends before the next non-child symbol.
+    """
+    lines = text.splitlines()
+    if not lines:
+        return []
+    symbols, is_symbol = _annotate_symbols(lines, lang)
+    entries: list[tuple[int, str]] = []
+    for i, flag in enumerate(is_symbol):
+        if flag and symbols[i]:
+            entries.append((i + 1, symbols[i]))
+    out: list[dict[str, object]] = []
+    for idx, (line_no, sym) in enumerate(entries):
+        end_line = len(lines)
+        for nxt_line, nxt_sym in entries[idx + 1 :]:
+            if not _is_child_symbol(nxt_sym, sym, lang):
+                end_line = max(line_no, nxt_line - 1)
+                break
+        out.append(
+            {
+                "line": line_no,
+                "end_line": end_line,
+                "symbol": sym,
+                "text": _compact_line(lines[line_no - 1], 160),
+            }
+        )
+    return out
+
+
 def chunk_text(
     text: str,
     lang: str = "text",

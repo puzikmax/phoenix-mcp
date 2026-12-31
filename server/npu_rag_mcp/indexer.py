@@ -102,6 +102,33 @@ def _walk_files(root: Path) -> list[str]:
     return out
 
 
+def list_indexable_files(
+    root: Path, ignore_rules: ignore.IgnoreRules | None = None
+) -> list[str]:
+    """Workspace files eligible for indexing (git-tracked/untracked or walk)."""
+    rules = ignore_rules if ignore_rules is not None else ignore.IgnoreRules(root)
+    rules.refresh()
+    files = _git_ls_files(root)
+    if files is None:
+        files = _walk_files(root)
+    out: list[str] = []
+    for rel in files:
+        rel = rel.replace("\\", "/")
+        if not _rel_allowed(rel) or rules.ignored(rel):
+            continue
+        full = root / rel
+        try:
+            st = full.stat()
+        except OSError:
+            continue
+        if not full.is_file():
+            continue
+        if st.st_size <= 0 or st.st_size > config.MAX_FILE_BYTES:
+            continue
+        out.append(rel)
+    return sorted(set(out))
+
+
 class Indexer(threading.Thread):
     def __init__(self, store: Store, root: Path, on_change: Any = None) -> None:
         super().__init__(name="npu-rag-indexer", daemon=True)
@@ -374,26 +401,7 @@ class Indexer(threading.Thread):
         return out
 
     def _list_files(self) -> list[str]:
-        self._ignore.refresh()
-        files = _git_ls_files(self.root)
-        if files is None:
-            files = _walk_files(self.root)
-        out: list[str] = []
-        for rel in files:
-            rel = rel.replace("\\", "/")
-            if not _rel_allowed(rel) or self._ignore.ignored(rel):
-                continue
-            full = self.root / rel
-            try:
-                st = full.stat()
-            except OSError:
-                continue
-            if not full.is_file():
-                continue
-            if st.st_size <= 0 or st.st_size > config.MAX_FILE_BYTES:
-                continue
-            out.append(rel)
-        return sorted(set(out))
+        return list_indexable_files(self.root, self._ignore)
 
     def _run_scan(self, paths: list[str] | None, force: bool) -> None:
         self._set(phase="scanning", total=0, done=0, current="", started_at=time.time(), finished_at=None, last_error=None)

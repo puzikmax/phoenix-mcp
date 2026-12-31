@@ -110,6 +110,22 @@ class Store:
             rows = self._conn.execute("SELECT path, mtime_ns, size FROM files").fetchall()
         return {r["path"]: (r["mtime_ns"], r["size"]) for r in rows}
 
+    def list_files(self) -> list[dict[str, Any]]:
+        """Indexed files ordered by path (path, lang, size, n_chunks)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT path, lang, size, n_chunks FROM files ORDER BY path"
+            ).fetchall()
+        return [
+            {
+                "path": str(r["path"]),
+                "lang": str(r["lang"]),
+                "size": int(r["size"]),
+                "n_chunks": int(r["n_chunks"]),
+            }
+            for r in rows
+        ]
+
     def replace_file(
         self,
         path: str,
@@ -228,6 +244,26 @@ class Store:
                         "content": r["content"],
                     }
         return out
+
+    def chunks_for_path(self, path: str) -> list[dict[str, Any]]:
+        """All chunks of one indexed file, ordered by start line then id."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, path, start_line, end_line, symbol, content "
+                "FROM chunks WHERE path=? ORDER BY start_line, id",
+                (path,),
+            ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "path": str(r["path"]),
+                "start_line": int(r["start_line"]),
+                "end_line": int(r["end_line"]),
+                "symbol": str(r["symbol"]),
+                "content": str(r["content"]),
+            }
+            for r in rows
+        ]
 
     # -- search -----------------------------------------------------------
 

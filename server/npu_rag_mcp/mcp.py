@@ -12,8 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, cleanup, config, usage
+from . import diff as diffmod
+from . import outline, related
 from .embeddings import EmbeddingService
-from .indexer import Indexer
+from .indexer import Indexer, list_indexable_files
 from .search import WorkspaceSource, do_search
 from .store import Store
 
@@ -27,7 +29,11 @@ INSTRUCTIONS = (
     "reranker/embeddings are unavailable or backfilling. rag_search accepts optional mode "
     "(hybrid|lexical|semantic), min_score (rerank-score cutoff), glob (fnmatch path filter) and "
     "max_chars (snippet size) parameters. Use rag_read to fetch the full text of a workspace "
-    "file (or a line range) straight from disk when a snippet is truncated. Call rag_index "
+    "file (or a line range) straight from disk when a snippet is truncated. rag_outline gives "
+    "a compact symbol map (classes/functions/headings with line ranges) before reading a file; "
+    "rag_related expands a path:line hit with neighboring chunks and similar chunks; rag_diff "
+    "lists git changes and files not yet reflected in the index (optionally searching lines "
+    "only in changed files). Call rag_index "
     "after large changes or switching branches (rebuild=true resets and re-indexes everything), "
     "rag_status to check indexing progress, embedding coverage, reranker and engine status, and "
     "rag_doctor for an OK/WARN/FAIL self-diagnostics checklist. rag_cleanup removes orphaned "
@@ -194,6 +200,141 @@ _TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "rag_outline",
+        "description": (
+            "Compact symbol outline (classes/functions/headings with line ranges) of a "
+            "workspace file, a directory, or indexed files matching a glob. Cheaper than "
+            "rag_read for navigating a file before opening exact lines."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Optional file or directory inside the workspace (default: indexed "
+                        "files, limited by max_files)."
+                    ),
+                },
+                "glob": {
+                    "type": "string",
+                    "description": "Optional fnmatch filter on workspace-relative paths.",
+                },
+                "max_files": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": outline.MAX_OUTLINE_FILES,
+                    "default": outline.DEFAULT_OUTLINE_FILES,
+                    "description": "Maximum files to outline.",
+                },
+                "max_symbols": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": outline.MAX_OUTLINE_SYMBOLS,
+                    "default": outline.DEFAULT_OUTLINE_SYMBOLS,
+                    "description": "Maximum symbols per file.",
+                },
+            },
+        },
+    },
+    {
+        "name": "rag_related",
+        "description": (
+            "Given a workspace file and optional line (a chunk from rag_search/rag_read), "
+            "return its neighboring chunks in the same file plus similar chunks from the "
+            "index (BM25 + optional vectors, RRF). Useful for context around a hit without "
+            "reading the whole file."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Workspace-relative or in-workspace absolute file path.",
+                },
+                "line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional 1-based line in the file; default: first chunk.",
+                },
+                "k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": related.MAX_RELATED_K,
+                    "default": related.DEFAULT_RELATED_K,
+                    "description": "Number of similar chunks to return.",
+                },
+                "neighbors": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": related.MAX_NEIGHBORS,
+                    "default": related.DEFAULT_NEIGHBORS,
+                    "description": (
+                        "Neighboring chunks before/after the source chunk to show "
+                        "(0 disables neighbors)."
+                    ),
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": list(config.SEARCH_MODES),
+                    "default": "hybrid",
+                    "description": (
+                        "Similarity mode: hybrid (BM25+vectors), lexical or semantic."
+                    ),
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": config.MAX_CHARS_LIMIT,
+                    "description": (
+                        f"Override snippet character limit (default {config.SNIPPET_MAX_CHARS})."
+                    ),
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "rag_diff",
+        "description": (
+            "Show workspace changes since the last index and/or in git: git working-tree "
+            "changes (or git diff against an optional base ref) plus files whose on-disk "
+            "state differs from the index. With query, search lines only in changed files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {
+                    "type": "string",
+                    "enum": ["all", "git", "index"],
+                    "default": "all",
+                    "description": (
+                        "Which changes to report: all (git + not indexed), git, or "
+                        "index (disk vs index)."
+                    ),
+                },
+                "base": {
+                    "type": "string",
+                    "description": (
+                        "Optional git ref to diff against (e.g. HEAD~1); implies a git "
+                        "comparison."
+                    ),
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional search query restricted to changed files.",
+                },
+                "k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": diffmod.MAX_DIFF_MATCHES,
+                    "default": diffmod.DEFAULT_DIFF_MATCHES,
+                    "description": "Maximum matching lines when query is given.",
+                },
+            },
+        },
+    },
+    {
         "name": "rag_doctor",
         "description": (
             "Read-only self-diagnostics: OK/WARN/FAIL checklist for the workspace, index, "
@@ -223,6 +364,22 @@ _TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _int_arg(
+    value: Any, name: str, default: int, lo: int, hi: int
+) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"'{name}' must be an integer")
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{name}' must be an integer")
+    if n < lo or n > hi:
+        raise ValueError(f"'{name}' must be between {lo} and {hi}")
+    return n
+
+
 class RAGServer:
     def __init__(self, root: Path | None = None) -> None:
         self.root = (root or config.workspace_root()).resolve()
@@ -237,6 +394,35 @@ class RAGServer:
         self.indexer.stop()
         self.embedder.stop()
         self.store.close()
+
+    # -- helpers ----------------------------------------------------------
+
+    def _resolve_ws_path(self, raw: Any, arg: str = "path") -> Path:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"'{arg}' must be a non-empty string")
+        p = Path(raw.strip()).expanduser()
+        if not p.is_absolute():
+            p = self.root / p
+        try:
+            resolved = p.resolve()
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"cannot resolve path: {type(exc).__name__}: {exc}")
+        try:
+            common = Path(os.path.commonpath([str(self.root), str(resolved)]))
+        except ValueError:
+            raise ValueError(f"path is outside the workspace: {resolved}")
+        if common != self.root:
+            raise ValueError(f"path is outside the workspace: {resolved}")
+        return resolved
+
+    def _outline_candidates(self, prefix: str) -> list[str]:
+        files = [it["path"] for it in self.store.list_files()]
+        if not files:
+            try:
+                files = list_indexable_files(self.root)
+            except Exception:  # noqa: BLE001 - outline still works for explicit files
+                files = []
+        return [p for p in files if p.startswith(prefix)]
 
     # -- tools ------------------------------------------------------------
 
@@ -639,6 +825,168 @@ class RAGServer:
             out.append(f"... ({total - end} more line(s); pass start/end for another range)")
         return "\n".join(out)
 
+    def tool_outline(self, args: dict[str, Any]) -> str:
+        raw_path = args.get("path")
+        glob = args.get("glob")
+        if glob is not None and not isinstance(glob, str):
+            raise ValueError("'glob' must be a string")
+        glob = (glob or "").strip() or None
+        max_files = _int_arg(
+            args.get("max_files"), "max_files",
+            outline.DEFAULT_OUTLINE_FILES, 1, outline.MAX_OUTLINE_FILES,
+        )
+        max_symbols = _int_arg(
+            args.get("max_symbols"), "max_symbols",
+            outline.DEFAULT_OUTLINE_SYMBOLS, 1, outline.MAX_OUTLINE_SYMBOLS,
+        )
+        notes: list[str] = []
+        files: list[str] = []
+        dir_label: str | None = None
+        if raw_path is not None:
+            resolved = self._resolve_ws_path(raw_path)
+            if resolved.is_file():
+                files = [resolved.relative_to(self.root).as_posix()]
+            elif resolved.is_dir():
+                rel_dir = resolved.relative_to(self.root).as_posix()
+                dir_label = rel_dir
+                prefix = "" if rel_dir == "." else rel_dir.rstrip("/") + "/"
+                files = self._outline_candidates(prefix)
+            else:
+                raise ValueError(f"not a file or directory: {resolved}")
+        else:
+            files = self._outline_candidates("")
+        files = outline.select_files(files, glob)
+        if not files:
+            if glob:
+                notes.append(f"no files matched glob {glob!r}")
+            if dir_label is not None and not glob:
+                notes.append(
+                    f"no indexed files under {dir_label or '.'} (run rag_index)"
+                )
+        if len(files) > max_files:
+            notes.append(
+                f"showing first {max_files} of {len(files)} file(s) "
+                "(raise max_files or narrow path/glob)"
+            )
+            files = files[:max_files]
+        entries = [
+            outline.outline_file(self.root / rel, rel, max_symbols=max_symbols)
+            for rel in files
+        ]
+        return outline.format_outline(entries, notes)
+
+    def tool_related(self, args: dict[str, Any]) -> str:
+        resolved = self._resolve_ws_path(args.get("path"))
+        if not resolved.is_file():
+            raise ValueError(f"not a file: {resolved}")
+        rel = resolved.relative_to(self.root).as_posix()
+        line_arg = args.get("line")
+        line: int | None = None
+        if line_arg is not None:
+            if isinstance(line_arg, bool):
+                raise ValueError("'line' must be an integer")
+            try:
+                line = int(line_arg)
+            except (TypeError, ValueError):
+                raise ValueError("'line' must be an integer")
+            if line < 1:
+                raise ValueError("'line' must be >= 1")
+        k = _int_arg(
+            args.get("k"), "k",
+            related.DEFAULT_RELATED_K, 1, related.MAX_RELATED_K,
+        )
+        neighbors = _int_arg(
+            args.get("neighbors"), "neighbors",
+            related.DEFAULT_NEIGHBORS, 0, related.MAX_NEIGHBORS,
+        )
+        mode = args.get("mode", "hybrid")
+        if mode is not None and not isinstance(mode, str):
+            raise ValueError("'mode' must be a string")
+        mode = (mode or "hybrid").strip().lower()
+        if mode not in config.SEARCH_MODES:
+            raise ValueError(
+                f"'mode' must be one of: {', '.join(config.SEARCH_MODES)}"
+            )
+        max_chars = args.get("max_chars")
+        if max_chars is not None:
+            max_chars = _int_arg(
+                max_chars, "max_chars",
+                config.SNIPPET_MAX_CHARS, 1, config.MAX_CHARS_LIMIT,
+            )
+        return related.related_text(
+            self.store,
+            rel,
+            line=line,
+            k=k,
+            neighbors=neighbors,
+            embedder=getattr(self, "embedder", None),
+            mode=mode,
+            max_chars=max_chars,
+        )
+
+    def tool_diff(self, args: dict[str, Any]) -> str:
+        mode = args.get("mode", "all")
+        if mode is not None and not isinstance(mode, str):
+            raise ValueError("'mode' must be a string")
+        mode = (mode or "all").strip().lower()
+        if mode not in ("all", "git", "index"):
+            raise ValueError("'mode' must be one of: all, git, index")
+        base = args.get("base")
+        if base is not None and not isinstance(base, str):
+            raise ValueError("'base' must be a string")
+        base = (base or "").strip() or None
+        if base and mode == "index":
+            raise ValueError("'base' cannot be combined with mode=index")
+        query = args.get("query")
+        if query is not None and not isinstance(query, str):
+            raise ValueError("'query' must be a string")
+        query = (query or "").strip() or None
+        k = _int_arg(
+            args.get("k"), "k",
+            diffmod.DEFAULT_DIFF_MATCHES, 1, diffmod.MAX_DIFF_MATCHES,
+        )
+        notes: list[str] = []
+        git_items: list[dict[str, str]] | None = None
+        index_items: list[dict[str, str]] | None = None
+        if mode in ("all", "git"):
+            if base:
+                git_items = diffmod.git_diff_changes(self.root, base)
+            else:
+                git_items = diffmod.git_worktree_changes(self.root)
+            if git_items is None:
+                if mode == "git":
+                    suffix = f" (base {base!r})" if base else ""
+                    return (
+                        f"rag_diff: git unavailable or not a git repository{suffix}; "
+                        "try mode=index."
+                    )
+                notes.append(
+                    "git unavailable or not a git repository; showing index changes only"
+                )
+        if mode in ("all", "index"):
+            index_items = diffmod.index_changes(self.root, self.store)
+        changed: list[dict[str, str]] = []
+        if mode in ("all", "git") and git_items:
+            changed.extend(git_items)
+        if mode in ("all", "index") and index_items:
+            changed.extend(index_items)
+        matches: list[dict[str, Any]] | None = None
+        if query is not None:
+            matches = (
+                diffmod.search_changed_lines(self.root, changed, query, k=k)
+                if changed
+                else []
+            )
+        return diffmod.format_diff(
+            mode=mode,
+            base=base,
+            git_items=git_items if mode in ("all", "git") else None,
+            index_items=index_items if mode in ("all", "index") else None,
+            notes=notes,
+            query=query,
+            matches=matches,
+        )
+
     # -- JSON-RPC ---------------------------------------------------------
 
     def _usage_roots(self, args: Any) -> list[Path]:
@@ -686,6 +1034,12 @@ class RAGServer:
                 text, is_error = self.tool_status(), False
             elif name == "rag_read":
                 text, is_error = self.tool_read(args), False
+            elif name == "rag_outline":
+                text, is_error = self.tool_outline(args), False
+            elif name == "rag_related":
+                text, is_error = self.tool_related(args), False
+            elif name == "rag_diff":
+                text, is_error = self.tool_diff(args), False
             elif name == "rag_doctor":
                 text, is_error = self.tool_doctor(), False
             elif name == "rag_cleanup":
@@ -696,7 +1050,8 @@ class RAGServer:
             text, is_error = f"{type(exc).__name__}: {exc}", True
         if name in (
             "rag_search", "rag_index", "rag_status",
-            "rag_read", "rag_doctor", "rag_cleanup",
+            "rag_read", "rag_outline", "rag_related", "rag_diff",
+            "rag_doctor", "rag_cleanup",
         ):
             self._record_usage(name, args, text)
         return {"content": [{"type": "text", "text": text}], "isError": is_error}

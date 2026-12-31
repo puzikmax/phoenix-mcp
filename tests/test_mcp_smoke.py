@@ -141,7 +141,17 @@ class McpSmokeTest(unittest.TestCase):
         names = [t["name"] for t in tools["result"]["tools"]]
         self.assertEqual(
             names,
-            ["rag_search", "rag_index", "rag_status", "rag_read", "rag_doctor", "rag_cleanup"],
+            [
+                "rag_search",
+                "rag_index",
+                "rag_status",
+                "rag_read",
+                "rag_outline",
+                "rag_related",
+                "rag_diff",
+                "rag_doctor",
+                "rag_cleanup",
+            ],
         )
         for t in tools["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")
@@ -234,6 +244,28 @@ class McpSmokeTest(unittest.TestCase):
         res = proc.request("tools/call", {"name": "rag_read", "arguments": {"path": "src/blob.dat"}})
         self.assertTrue(res["result"]["isError"])
         self.assertIn("binary file", res["result"]["content"][0]["text"])
+
+        # Stage 3.7: navigation tools.
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_outline", "arguments": {"path": "src/helper.py"}},
+        )
+        self.assertFalse(res["result"]["isError"])
+        outline_text = res["result"]["content"][0]["text"]
+        self.assertIn("rag_outline:", outline_text)
+        self.assertIn("loadModelRegistry", outline_text)
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_related", "arguments": {"path": "src/helper.py", "line": 1}},
+        )
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("rag_related src/helper.py", res["result"]["content"][0]["text"])
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_diff", "arguments": {"mode": "index"}},
+        )
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("rag_diff:", res["result"]["content"][0]["text"])
 
         # Stage 3.5/3.6: doctor checklist and cleanup dry-run (nothing deleted).
         res = proc.request("tools/call", {"name": "rag_doctor", "arguments": {}})

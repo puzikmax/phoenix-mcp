@@ -43,10 +43,12 @@ try:  # reuse read-only checks from rag_doctor/cleanup (stdlib-only)
     from npu_rag_mcp import cleanup as rag_cleanup
     from npu_rag_mcp import config as rag_config
     from npu_rag_mcp import doctor as rag_doctor
+    from npu_rag_mcp import usage as rag_usage
 except Exception:  # pragma: no cover - monitor degrades gracefully
     rag_cleanup = None
     rag_config = None
     rag_doctor = None
+    rag_usage = None
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +84,36 @@ def fmt_bytes(n: float | int | None) -> str:
         if n < 1024 or unit == "ТБ":
             return f"{n:.1f} {unit}" if n < 100 else f"{n:.0f} {unit}"
     return f"{n:.1f} ТБ"
+
+
+def fmt_tokens(n: float | int | None) -> str:
+    if n is None:
+        return "—"
+    try:
+        v = float(n)
+    except (TypeError, ValueError):
+        return "—"
+    if abs(v) < 1000:
+        return f"{v:.0f}"
+    if abs(v) < 1_000_000:
+        return f"{v / 1000.0:.1f} тыс."
+    return f"{v / 1_000_000.0:.2f} млн"
+
+
+def empty_usage_stats() -> dict:
+    return {
+        "calls": 0,
+        "searches": 0,
+        "mcp_chars": 0,
+        "baseline_chars": 0,
+        "mcp_tokens": 0,
+        "baseline_tokens": 0,
+        "saved_tokens": 0,
+        "saved_pct": None,
+        "since": None,
+        "last": None,
+        "tools": {},
+    }
 
 
 def fmt_ms(ms: float | None) -> str:
@@ -900,6 +932,7 @@ class Collector:
         self._next_health_at = 0.0
         self._health_every = max(1.5, interval * 2.0)
         self._tokenizer_cache: tuple[str, tuple[str, str], float] | None = None
+        self._usage_cache: tuple[str, float, dict] | None = None
 
     @staticmethod
     def _read_index_workspace(db_path: Path) -> str | None:
@@ -1347,6 +1380,25 @@ class Collector:
             "doctor": doctor_info,
         }
 
+    def _usage_stats(self, key: str) -> dict:
+        now = time.time()
+        cache = self._usage_cache
+        if cache is not None and cache[0] == key and now - cache[1] < 5.0:
+            return cache[2]
+        stats: dict | None = None
+        if rag_usage is not None:
+            try:
+                stats = rag_usage.aggregate_usage(
+                    path=self.home / rag_usage.USAGE_FILENAME,
+                    ws_key=key,
+                )
+            except Exception:  # noqa: BLE001 - monitor must still render
+                stats = None
+        if not isinstance(stats, dict):
+            stats = empty_usage_stats()
+        self._usage_cache = (key, now, stats)
+        return stats
+
     def collect(self, force_health: bool = False) -> dict:
         ts = time.time()
         hres = self._check_health(force=force_health)
@@ -1478,6 +1530,7 @@ class Collector:
             orphan=orphan_selected,
             doctor_checks=doctor_checks,
         )
+        usage_stats = self._usage_stats(self._selected_key)
         return {
             "ts": time.time(),
             "state": state,
@@ -1496,6 +1549,7 @@ class Collector:
             "cleanup": cleanup,
             "selected_workspace": str(index_info.get("workspace") or self.workspace),
             "log": log_info,
+            "usage": usage_stats,
             "url": self.url,
             "workspace": str(self.workspace),
         }
@@ -1565,6 +1619,7 @@ class CollectorThread(threading.Thread):
                     "cleanup": {"count": 0, "bytes": 0, "indexes": []},
                     "selected_workspace": str(self.collector.workspace),
                     "log": {"stats": {}, "last_request": None, "last_event": None},
+                    "usage": empty_usage_stats(),
                     "url": self.collector.url,
                     "workspace": str(self.collector.workspace),
                 }

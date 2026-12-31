@@ -54,6 +54,7 @@ from monitor_core import (  # noqa: E402
     fmt_clock,
     fmt_duration,
     fmt_ms,
+    fmt_tokens,
     fmt_ts,
     npuignore_info,
     percentile,
@@ -653,22 +654,118 @@ class MonitorApp:
             self._icon_img = None
 
         self._build_ui()
-        root.update_idletasks()
-        min_width = int(round(630 * self.scale))
-        width = max(min_width, root.winfo_reqwidth())
-        height = root.winfo_reqheight()
-        root.geometry(f"{width}x{height}")
+        self._fit_window()
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Unmap>", self._on_unmap)
+        root.bind_all("<MouseWheel>", self._on_main_mousewheel, add="+")
         root.after(100, self._poll_snapshot)
         root.after(120, self._poll_tray_events)
 
     # -- layout -----------------------------------------------------------
 
+    def _fit_window(self) -> None:
+        self.root.update_idletasks()
+        min_width = int(round(630 * self.scale))
+        width = max(min_width, self.main.winfo_reqwidth())
+        content_h = max(1, self.main.winfo_reqheight())
+        try:
+            screen_h = int(self.root.winfo_screenheight())
+        except Exception:
+            screen_h = 900
+        margin = int(round(90 * self.scale))
+        max_h = max(int(round(280 * self.scale)), screen_h - margin)
+        height = min(content_h, max_h)
+        overflow = content_h > height
+        self.main_scroll_visible = overflow
+        if overflow:
+            self.main_scroll.grid(row=0, column=1, sticky="ns")
+        else:
+            self.main_scroll.grid_remove()
+        try:
+            sb_w = int(self.main_scroll.winfo_reqwidth()) if overflow else 0
+        except Exception:
+            sb_w = 16 if overflow else 0
+        try:
+            self.scroll_canvas.configure(
+                scrollregion=self.scroll_canvas.bbox("all")
+            )
+        except tk.TclError:
+            pass
+        self.root.geometry(f"{width + sb_w}x{height}")
+
+    def _on_main_frame_configure(self, _event=None) -> None:
+        try:
+            self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+        except tk.TclError:
+            pass
+        self._update_main_scrollbar()
+
+    def _on_main_canvas_configure(self, event) -> None:
+        try:
+            self.scroll_canvas.itemconfigure(self._main_window_id, width=event.width)
+            self.scroll_canvas.configure(scrollregion=self.scroll_canvas.bbox("all"))
+        except tk.TclError:
+            pass
+        self._update_main_scrollbar()
+
+    def _update_main_scrollbar(self) -> None:
+        try:
+            content_h = self.main.winfo_reqheight()
+            view_h = max(1, self.scroll_canvas.winfo_height())
+            overflow = content_h > view_h + 1
+            if overflow != self.main_scroll_visible:
+                self.main_scroll_visible = overflow
+                if overflow:
+                    self.main_scroll.grid(row=0, column=1, sticky="ns")
+                else:
+                    self.main_scroll.grid_remove()
+                    self.scroll_canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
+    def _on_main_mousewheel(self, event):
+        try:
+            if self._closing:
+                return "break"
+            if self.main.winfo_reqheight() <= self.scroll_canvas.winfo_height():
+                return None
+            delta = getattr(event, "delta", 0)
+            if not delta:
+                return None
+            if abs(delta) >= 120:
+                step = -int(delta / 120)
+            else:
+                step = -1 if delta > 0 else 1
+            if step == 0:
+                step = -1 if delta > 0 else 1
+            self.scroll_canvas.yview_scroll(step * 3, "units")
+        except tk.TclError:
+            return None
+        return "break"
+
     def _build_ui(self) -> None:
-        main = tk.Frame(self.root, bg=BG)
-        main.pack(fill="both", expand=True, padx=12, pady=10)
+        self.root.grid_rowconfigure(0, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
+        self.scroll_canvas = tk.Canvas(
+            self.root, bg=BG, highlightthickness=0, bd=0, width=1, height=1,
+            yscrollincrement=max(12, int(round(18 * self.scale))),
+        )
+        self.scroll_canvas.grid(row=0, column=0, sticky="nsew")
+        self.main_scroll = tk.Scrollbar(
+            self.root, orient="vertical", command=self.scroll_canvas.yview,
+        )
+        self.main_scroll.grid(row=0, column=1, sticky="ns")
+        self.main_scroll.grid_remove()
+        self.scroll_canvas.configure(yscrollcommand=self.main_scroll.set)
+        self.main = tk.Frame(self.scroll_canvas, bg=BG, padx=12, pady=10)
+        self._main_window_id = self.scroll_canvas.create_window(
+            (0, 0), window=self.main, anchor="nw",
+        )
+        self.main.bind("<Configure>", self._on_main_frame_configure)
+        self.scroll_canvas.bind("<Configure>", self._on_main_canvas_configure)
+        self.main_scroll_visible = False
+        main = self.main
 
         header = tk.Frame(main, bg=BG)
         header.pack(fill="x", pady=(0, 8))
@@ -837,6 +934,22 @@ class MonitorApp:
         )
         self.hist_canvas.pack(fill="x", pady=(3, 0))
 
+        # Token savings card (rough estimate from MCP usage log)
+        toks = self._card(main, "ЭКОНОМИЯ ТОКЕНОВ · ОЦЕНКА")
+        self.v_tokens = tk.StringVar(value="—")
+        self.tokens_lbl = tk.Label(
+            toks, textvariable=self.v_tokens, bg=CARD, fg=TEXT,
+            font=self.f_base, anchor="w", justify="left",
+            wraplength=int(500 * self.scale),
+        )
+        self.tokens_lbl.pack(fill="x")
+        tk.Label(
+            toks,
+            text="≈4 символа = 1 токен · без MCP: чтение найденных файлов целиком",
+            bg=CARD, fg=MUTED, font=self.f_small, anchor="w", justify="left",
+            wraplength=int(500 * self.scale),
+        ).pack(fill="x", pady=(2, 0))
+
         # Processes card
         procs = self._card(main, "ПРОЦЕССЫ NPU-RAG")
         self.v_mcp = tk.StringVar(value="—")
@@ -902,9 +1015,10 @@ class MonitorApp:
                 if step == 0:
                     step = -1 if event.delta > 0 else 1
                 self.ws_canvas.yview_scroll(step * 2, "units")
+                return "break"
         except tk.TclError:
             pass
-        return "break"
+        return None
 
     def _fit_ws_canvas(self) -> None:
         if self._closing:
@@ -1573,6 +1687,34 @@ class MonitorApp:
         else:
             self.last_ev_var.set("событие: —")
             self.last_ev_lbl.config(fg=MUTED)
+
+        # Token savings card
+        us = snap.get("usage")
+        if not isinstance(us, dict):
+            us = {}
+        token_calls = int(us.get("calls") or 0)
+        if token_calls <= 0:
+            self.v_tokens.set(
+                "пока нет данных — статистика копится по вызовам MCP"
+            )
+            self.tokens_lbl.config(fg=MUTED)
+        else:
+            saved = int(us.get("saved_tokens") or 0)
+            mcp_tok = int(us.get("mcp_tokens") or 0)
+            base_tok = int(us.get("baseline_tokens") or 0)
+            searches = int(us.get("searches") or 0)
+            pct = us.get("saved_pct")
+            pct_s = f" ({float(pct):.1f}%)" if isinstance(pct, (int, float)) else ""
+            if saved >= 0:
+                head = f"сэкономлено ≈ {fmt_tokens(saved)} токенов{pct_s}"
+            else:
+                head = f"перерасход ≈ {fmt_tokens(abs(saved))} токенов{pct_s}"
+            self.v_tokens.set(
+                f"{head} · MCP {fmt_tokens(mcp_tok)} vs без MCP "
+                f"{fmt_tokens(base_tok)} · вызовов {token_calls} "
+                f"(поисков {searches})"
+            )
+            self.tokens_lbl.config(fg=ACCENT if saved >= 0 else WARN)
 
         # Processes card
         mcp_n = int(snap.get("mcp_count") or 0)

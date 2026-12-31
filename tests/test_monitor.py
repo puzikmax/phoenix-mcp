@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import sys
@@ -231,6 +232,48 @@ class CollectorCleanupTests(unittest.TestCase):
             self.assertIn("nodbkey", keys)
             row = next(it for it in snap["workspaces"] if it["key"] == "nodbkey")
             self.assertTrue(row["orphan"])
+
+    def test_collect_reads_usage_stats_for_selected_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / "home"
+            ws = base / "ws"
+            ws.mkdir()
+            key = mc.workspace_key(ws)
+            usage_file = home / "mcp_usage.jsonl"
+            usage_file.parent.mkdir(parents=True)
+            usage_file.write_text(
+                json.dumps(
+                    {"ts": 1.0, "ws": key, "tool": "rag_search",
+                     "out": 400, "base": 4000}
+                )
+                + "\n"
+                + json.dumps(
+                    {"ts": 2.0, "ws": "other", "tool": "rag_search",
+                     "out": 10, "base": 10}
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            env = {
+                "NPU_RAG_HOME": str(home),
+                "NPU_RAG_EMBED": "0",
+                "NPU_RAG_RERANK": "0",
+            }
+            with mock.patch.dict(os.environ, env):
+                collector = mc.Collector(ws, projects_root=None)
+                collector.health.check = lambda: {
+                    "online": False, "timeout": False, "error": "down", "data": None
+                }
+                collector.proc_sampler.sample = lambda *_a, **_k: ([], None)
+                collector._doctor_checks = lambda *_a, **_k: []  # type: ignore[assignment]
+                snap = collector.collect(force_health=True)
+            us = snap["usage"]
+            self.assertEqual(us["calls"], 1)
+            self.assertEqual(us["searches"], 1)
+            self.assertEqual(us["mcp_tokens"], 100)
+            self.assertEqual(us["baseline_tokens"], 1000)
+            self.assertEqual(us["saved_tokens"], 900)
 
 
 class HistoryTests(unittest.TestCase):

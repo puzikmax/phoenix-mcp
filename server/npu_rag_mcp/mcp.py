@@ -11,7 +11,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import __version__, cleanup, config
+from . import __version__, cleanup, config, usage
 from .embeddings import EmbeddingService
 from .indexer import Indexer
 from .search import WorkspaceSource, do_search
@@ -472,6 +472,23 @@ class RAGServer:
                 )
         except Exception:  # noqa: BLE001 - status must never fail on cleanup scan
             pass
+        try:
+            us = usage.aggregate_usage(
+                ws_key=config.workspace_key(self.root)
+            )
+            if us["calls"]:
+                pct = (
+                    f" ({us['saved_pct']}%)"
+                    if us["saved_pct"] is not None else ""
+                )
+                lines.append(
+                    f"token_savings: ~{us['saved_tokens']} tokens{pct} · "
+                    f"mcp={us['mcp_tokens']} vs baseline={us['baseline_tokens']} · "
+                    f"calls={us['calls']} · searches={us['searches']} "
+                    "(estimate ~4 chars/token; baseline = full matched files)"
+                )
+        except Exception:  # noqa: BLE001 - status must never fail on usage stats
+            pass
         if st["busy"] or st["total"]:
             lines.append(f"progress: {st['done']}/{st['total']}" + (f" · {st['current']}" if st["current"] else ""))
         if st["finished_at"]:
@@ -624,6 +641,39 @@ class RAGServer:
 
     # -- JSON-RPC ---------------------------------------------------------
 
+    def _usage_roots(self, args: Any) -> list[Path]:
+        roots = [self.root]
+        raw = args.get("extra_workspaces") if isinstance(args, dict) else None
+        if isinstance(raw, str):
+            raw = [raw]
+        if isinstance(raw, list):
+            for item in raw[: config.MAX_EXTRA_WORKSPACES]:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                p = Path(item.strip()).expanduser()
+                if not p.is_absolute():
+                    p = self.root / p
+                try:
+                    roots.append(p.resolve())
+                except OSError:
+                    roots.append(p)
+        return roots
+
+    def _record_usage(self, name: str, args: Any, text: str) -> None:
+        try:
+            roots = self._usage_roots(args)
+            out_chars, base_chars = usage.call_chars(
+                name, text, roots, current_workspace=self.root
+            )
+            usage.record_usage(
+                config.workspace_key(self.root),
+                name,
+                out_chars,
+                base_chars,
+            )
+        except Exception:  # noqa: BLE001 - stats must never break a tool call
+            pass
+
     def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
             if not isinstance(args, dict):
@@ -644,6 +694,11 @@ class RAGServer:
                 raise ValueError(f"unknown tool: {name}")
         except Exception as exc:  # noqa: BLE001
             text, is_error = f"{type(exc).__name__}: {exc}", True
+        if name in (
+            "rag_search", "rag_index", "rag_status",
+            "rag_read", "rag_doctor", "rag_cleanup",
+        ):
+            self._record_usage(name, args, text)
         return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
     def handle(self, msg: Any) -> dict[str, Any] | None:

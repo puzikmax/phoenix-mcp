@@ -10,7 +10,7 @@ from unittest import mock
 
 from _helpers import write
 
-from npu_rag_mcp import cleanup, config
+from npu_rag_mcp import cleanup, config, usage
 from npu_rag_mcp.mcp import RAGServer
 from npu_rag_mcp.store import Store
 
@@ -220,6 +220,19 @@ class StatusOrphanTests(unittest.TestCase):
         text = RAGServer.tool_status(self.h)
         self.assertIn("orphan_indexes: 1", text)
         self.assertIn("rag_cleanup", text)
+
+    def test_status_reports_token_savings(self) -> None:
+        self.assertNotIn("token_savings", RAGServer.tool_status(self.h))
+        usage.record_usage(
+            config.workspace_key(self.ws),
+            "rag_search",
+            400,
+            4000,
+            ts=1.0,
+        )
+        text = RAGServer.tool_status(self.h)
+        self.assertIn("token_savings: ~900 tokens", text)
+        self.assertIn("searches=1", text)
 
 
 if __name__ == "__main__":

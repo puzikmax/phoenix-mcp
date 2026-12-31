@@ -13,7 +13,7 @@ from unittest import mock
 from _helpers import wait_idle, write
 
 from npu_rag_mcp import config, vectors
-from npu_rag_mcp.embeddings import EmbeddingService, _pack_rerank_inputs
+from npu_rag_mcp.embeddings import EmbeddingService, _flush_due, _pack_rerank_inputs
 from npu_rag_mcp.engine_client import EngineError
 from npu_rag_mcp.indexer import Indexer
 from npu_rag_mcp.search import _rerank_candidates, _rerank_pool_size, do_search, rrf_fuse
@@ -269,6 +269,24 @@ class RerankPackTests(unittest.TestCase):
         packed, order = _pack_rerank_inputs(inputs)
         self.assertEqual(order, [0, 1, 2])
         self.assertEqual(packed, inputs)
+
+
+class FlushPolicyTests(unittest.TestCase):
+    def test_progress_flush_uses_minimum_rows_and_fraction(self) -> None:
+        self.assertFalse(_flush_due(15, 20, 0.1, 0.0))
+        self.assertTrue(_flush_due(16, 20, 0.1, 0.0))
+        # 5% of the current table size once the table is large.
+        self.assertFalse(_flush_due(49, 1000, 0.1, 0.0))
+        self.assertTrue(_flush_due(50, 1000, 0.1, 0.0))
+
+    def test_time_flush_is_staleness_bound(self) -> None:
+        self.assertFalse(_flush_due(1, 100000, 59.9, 0.0))
+        self.assertTrue(_flush_due(1, 100000, 60.0, 0.0))
+
+    def test_very_slow_rewrite_stretches_bound(self) -> None:
+        # 8 s rewrite -> 80 s interval keeps flush I/O <=~10% of wall time.
+        self.assertFalse(_flush_due(1, 100000, 60.0, 8.0))
+        self.assertTrue(_flush_due(1, 100000, 80.0, 8.0))
 
 
 class RerankPoolTests(unittest.TestCase):

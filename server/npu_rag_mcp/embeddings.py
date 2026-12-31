@@ -39,8 +39,41 @@ META_COUNT = "embed_count"
 META_UPDATED = "embed_updated_at"
 
 _RERANK_MAX_POS = 512
-_VECTOR_FLUSH_BATCHES = 4
-_VECTOR_FLUSH_SECONDS = 2.0
+# Incremental sidecar flushes are full rewrites whose cost grows with the index.
+# Rewriting a large sidecar every few batches makes backfill write O(n^2) bytes.
+# Flush once pending rows are a small fraction of the table (so the table grows
+# geometrically and total write volume is ~linear) or when the staleness bound
+# is hit. Very slow rewrites (>6 s) also stretch the bound to keep I/O <=~10%.
+_VECTOR_FLUSH_MIN_ROWS = 16
+_VECTOR_FLUSH_FRACTION = 0.05
+_VECTOR_FLUSH_STALENESS_SECONDS = 60.0
+_VECTOR_FLUSH_COST_RATIO = 10.0
+
+
+def _flush_due(
+    pending_rows: int,
+    total_rows: int,
+    elapsed: float,
+    flush_seconds: float,
+) -> bool:
+    """Whether the dirty sidecar should be flushed now.
+
+    `total_rows` is the current table size (not the target): a 5% growth step
+    keeps early flushes small and bounds total rewrite volume to ~constant times
+    the final sidecar. The time check is a staleness bound for searches, scaled
+    up only when a full rewrite itself is slow.
+    """
+    max_elapsed = max(
+        _VECTOR_FLUSH_STALENESS_SECONDS,
+        float(flush_seconds) * _VECTOR_FLUSH_COST_RATIO,
+    )
+    if elapsed >= max_elapsed:
+        return True
+    progress = max(
+        _VECTOR_FLUSH_MIN_ROWS,
+        math.ceil(max(1, total_rows) * _VECTOR_FLUSH_FRACTION),
+    )
+    return pending_rows >= progress
 
 
 def _pack_rerank_inputs(inputs: list[list[int]]) -> tuple[list[list[int]], list[int]]:
@@ -431,16 +464,19 @@ class EmbeddingService:
         batch_chunks = config.embed_batch_chunks()
         batch_tokens = config.embed_batch_tokens()
         fetch_limit = max(batch_chunks * 2, batch_chunks + 1)
-        flush_batches = 0
+        flush_rows = 0
         last_flush = time.monotonic()
+        last_flush_seconds = 0.0
         dirty = False
 
         def flush_locked() -> None:
-            nonlocal flush_batches, last_flush, dirty
+            nonlocal flush_rows, last_flush, last_flush_seconds, dirty
+            t0 = time.perf_counter()
             vectors.write_sidecar(self.sidecar_path, self._dim, self._vectors.items())
+            last_flush_seconds = time.perf_counter() - t0
             self._set_meta_locked(self._model_name, self._dim, len(self._vectors))
             self._meta_count = len(self._vectors)
-            flush_batches = 0
+            flush_rows = 0
             last_flush = time.monotonic()
             dirty = False
 
@@ -514,15 +550,17 @@ class EmbeddingService:
                 with self._lock:
                     self._vectors.update(new_rows)
                     dirty = True
-                    flush_batches += 1
+                    flush_rows += len(new_rows)
                     self._session_chunks += len(group)
                     self._session_tokens += sum(len(ids) for _, ids in group)
                     self._session_embed_seconds += dt
                     self._last_batch_ms = dt * 1000.0
                     self._last_embed_at = time.time()
-                    if (
-                        flush_batches >= _VECTOR_FLUSH_BATCHES
-                        or time.monotonic() - last_flush >= _VECTOR_FLUSH_SECONDS
+                    if _flush_due(
+                        flush_rows,
+                        len(self._vectors),
+                        time.monotonic() - last_flush,
+                        last_flush_seconds,
                     ):
                         flush_locked()
         with self._lock:

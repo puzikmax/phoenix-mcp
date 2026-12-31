@@ -11,7 +11,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import __version__, config
+from . import __version__, cleanup, config
 from .embeddings import EmbeddingService
 from .indexer import Indexer
 from .search import WorkspaceSource, do_search
@@ -412,47 +412,20 @@ class RAGServer:
         if not indexes_root.is_dir():
             return f"rag_cleanup: no index directory at {indexes_root}; nothing to do."
         current_key = config.workspace_key(self.root)
-        orphans: list[tuple[Path, str]] = []
-        kept = 0
-        for entry in sorted(indexes_root.iterdir()):
-            if not entry.is_dir():
-                continue
-            db = entry / "index.sqlite"
-            workspace = ""
-            if db.is_file():
-                try:
-                    probe = Store(db)
-                    try:
-                        workspace = probe.meta_get("workspace") or ""
-                    finally:
-                        probe.close()
-                except Exception:  # noqa: BLE001
-                    workspace = ""
-            if workspace and Path(workspace).is_dir():
-                kept += 1
-                continue
-            # No readable workspace meta: treat as orphan only when the key is
-            # not the current workspace (never delete the live index).
-            if entry.name == current_key:
-                kept += 1
-                continue
-            orphans.append((entry, workspace))
+        scan = cleanup.scan_orphans(indexes_root, current_key)
+        orphans = scan["orphans"]
+        kept = int(scan["kept"])
         if not orphans:
             return (
                 f"rag_cleanup: no orphaned indexes ({kept} healthy index dir(s) under "
                 f"{indexes_root})."
             )
-        total_bytes = 0
+        total_bytes = int(scan["bytes"])
         listing: list[str] = []
-        for path, workspace in orphans:
-            size = 0
-            for f in path.rglob("*"):
-                try:
-                    if f.is_file():
-                        size += f.stat().st_size
-                except OSError:
-                    pass
-            total_bytes += size
+        for item in orphans:
+            path = Path(str(item["path"]))
+            workspace = str(item.get("workspace") or "")
+            size = int(item.get("bytes") or 0)
             listing.append(
                 f"  - {path} ({size / (1024 * 1024):.1f} MB)"
                 + (f" · workspace={workspace}" if workspace else " · workspace meta unreadable")
@@ -465,7 +438,8 @@ class RAGServer:
             return "\n".join([header] + listing + ["(pass confirm=true to delete)"])
         removed = 0
         errors: list[str] = []
-        for path, _workspace in orphans:
+        for item in orphans:
+            path = Path(str(item["path"]))
             try:
                 shutil.rmtree(path)
                 removed += 1
@@ -486,6 +460,18 @@ class RAGServer:
             f"files: {stats['files']} · chunks: {stats['chunks']} · indexed bytes: {stats['bytes']}",
             f"phase: {st['phase']} · pending: {st['pending']} · initial_ready: {st['initial_ready']}",
         ]
+        try:
+            scan = cleanup.scan_orphans(
+                config.data_home() / "indexes", config.workspace_key(self.root)
+            )
+            if scan["count"]:
+                lines.append(
+                    f"orphan_indexes: {scan['count']} "
+                    f"({scan['bytes'] / (1024 * 1024):.1f} MB) · "
+                    "run rag_cleanup with confirm=true"
+                )
+        except Exception:  # noqa: BLE001 - status must never fail on cleanup scan
+            pass
         if st["busy"] or st["total"]:
             lines.append(f"progress: {st['done']}/{st['total']}" + (f" · {st['current']}" if st["current"] else ""))
         if st["finished_at"]:

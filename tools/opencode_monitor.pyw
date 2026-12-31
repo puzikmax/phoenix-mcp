@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""NPU-RAG Monitor: маленькое read-only окно статистики с иконкой в трее.
+"""NPU-RAG Monitor: ????????? read-only ???? ?????????? ? ??????? ? ????.
 
-Только стандартная библиотека Python (tkinter + ctypes Win32).
-Монитор не запускает движок и не вызывает NPU: он лишь читает GET /health,
-engine.log, index.sqlite/vectors.bin и сведения о процессах npu-rag.
+?????? ??????????? ?????????? Python (tkinter + ctypes Win32). ?????? ??????
+????? ????? ? ``tools/monitor_core.py`` (????? ? ``tests/test_monitor.py``).
+??????? ?? ????????? ?????? ? ?? ???????? NPU: ?? ???? ?????? GET /health,
+engine.log, index.sqlite/vectors.bin, read-only ???????? rag_doctor ? ????????
+? ????????? npu-rag.
 """
 
 from __future__ import annotations
@@ -11,22 +13,14 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
-import hashlib
 import json
-import math
 import os
 import queue
 import re
-import sqlite3
 import struct
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
-import zlib
-from collections import Counter, deque
-from datetime import datetime
 from pathlib import Path
 
 try:
@@ -41,1339 +35,38 @@ if sys.platform == "win32":
 else:  # pragma: no cover
     wt = None
 
+from monitor_core import (  # noqa: E402
+    Alert,
+    AlertEngine,
+    Collector,
+    CollectorThread,
+    EngineLogMonitor,
+    HealthChecker,
+    HistoryStore,
+    IndexMonitor,
+    ProcessSampler,
+    clip_middle,
+    data_home,
+    detect_projects_root,
+    engine_url,
+    expected_models,
+    fmt_bytes,
+    fmt_clock,
+    fmt_duration,
+    fmt_ms,
+    fmt_ts,
+    npuignore_info,
+    percentile,
+    read_history,
+    sample_from_snapshot,
+    sparkline,
+    workspace_key,
+    _env_bool,
+)
 
-APP_TITLE = "NPU-RAG — статистика"
+APP_TITLE = "NPU-RAG ? ??????????"
 TRAY_TIP = "NPU-RAG Monitor"
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-# ---------------------------------------------------------------------------
-# Paths / formatting / small helpers
-# ---------------------------------------------------------------------------
-
-def data_home() -> Path:
-    raw = os.environ.get("NPU_RAG_HOME")
-    if raw:
-        return Path(raw).expanduser().resolve()
-    base = os.environ.get("LOCALAPPDATA")
-    if base:
-        return Path(base) / "npu-rag"
-    return Path.home() / ".local" / "share" / "npu-rag"
-
-
-def engine_url() -> str:
-    return os.environ.get("NPU_RAG_ENGINE_URL", "http://127.0.0.1:17653").rstrip("/")
-
-
-def workspace_key(root: Path) -> str:
-    return hashlib.sha1(os.path.normcase(str(root)).encode("utf-8")).hexdigest()[:16]
-
-
-def fmt_bytes(n: float | int | None) -> str:
-    if n is None:
-        return "—"
-    n = float(n)
-    if n < 1024:
-        return f"{int(n)} Б"
-    for unit in ("КБ", "МБ", "ГБ", "ТБ"):
-        n /= 1024.0
-        if n < 1024 or unit == "ТБ":
-            return f"{n:.1f} {unit}" if n < 100 else f"{n:.0f} {unit}"
-    return f"{n:.1f} ТБ"
-
-
-def fmt_ms(ms: float | None) -> str:
-    if ms is None:
-        return "—"
-    if ms < 1000:
-        return f"{ms:.0f} мс" if ms >= 10 else f"{ms:.1f} мс"
-    return f"{ms / 1000.0:.2f} с"
-
-
-def fmt_duration(seconds: float | None) -> str:
-    if seconds is None or seconds < 0:
-        return "—"
-    s = int(seconds)
-    if s < 60:
-        return f"{s} с"
-    m, s = divmod(s, 60)
-    if m < 60:
-        return f"{m} мин {s:02d} с"
-    h, m = divmod(m, 60)
-    if h < 24:
-        return f"{h} ч {m:02d} мин"
-    d, h = divmod(h, 24)
-    return f"{d} д {h} ч"
-
-
-def fmt_ts(ts: float | None, with_date: bool = True) -> str:
-    if not ts:
-        return "—"
-    try:
-        dt = datetime.fromtimestamp(ts)
-    except (OverflowError, OSError, ValueError):
-        return "—"
-    return dt.strftime("%d.%m %H:%M:%S" if with_date else "%H:%M:%S")
-
-
-def fmt_clock(ts: float | None) -> str:
-    if not ts:
-        return "журнал"
-    return fmt_ts(ts, with_date=False)
-
-
-def clip_middle(text: str, max_len: int) -> str:
-    if len(text) <= max_len:
-        return text
-    if max_len < 8:
-        return text[:max_len]
-    left = (max_len - 1) // 2
-    right = max_len - 1 - left
-    return text[:left] + "…" + text[-right:]
-
-
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    return raw.strip().lower() not in ("0", "false", "off", "no", "")
-
-
-def _env_int(name: str, default: int, lo: int, hi: int) -> int:
-    try:
-        value = int(os.environ.get(name, str(default)))
-    except ValueError:
-        value = default
-    return max(lo, min(hi, value))
-
-
-_SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
-
-
-def sparkline(values, width: int = 12) -> str:
-    """Compact unicode sparkline for the last `width` samples."""
-    data = [float(v) for v in values if v is not None]
-    if not data:
-        return "—"
-    data = data[-width:]
-    lo, hi = min(data), max(data)
-    if hi - lo < 1e-9:
-        return _SPARK_BLOCKS[3] * len(data)
-    span = hi - lo
-    return "".join(
-        _SPARK_BLOCKS[int(round((v - lo) / span * 7))] for v in data
-    )
-
-
-def percentile(values, pct: float) -> float | None:
-    """Nearest-rank percentile (pct in 0..100)."""
-    data = sorted(float(v) for v in values if v is not None)
-    if not data:
-        return None
-    if len(data) == 1:
-        return data[0]
-    rank = max(1, min(len(data), math.ceil(pct / 100.0 * len(data))))
-    return data[rank - 1]
-
-
-# Expected model configuration (same aliases/defaults as server/npu_rag_mcp/config.py).
-_EMBED_MODEL_INFO = {
-    "qwen3-embedding-0.6b": ("Qwen3-Embedding-0.6B", 1024),
-    "e5-small": ("multilingual-e5-small", 384),
-}
-_EMBED_MODEL_ALIASES = {
-    "qwen3": "qwen3-embedding-0.6b",
-    "qwen3-embedding-0.6b": "qwen3-embedding-0.6b",
-    "qwen3-embedding-0.6b-1024": "qwen3-embedding-0.6b",
-    "e5": "e5-small",
-    "e5-small": "e5-small",
-    "multilingual-e5-small": "e5-small",
-}
-_RERANK_MODEL_NAMES = {
-    "qwen3-reranker-0.6b": "Qwen3-Reranker-0.6B",
-    "qwen3-reranker": "Qwen3-Reranker-0.6B",
-    "qwen3reranker": "Qwen3-Reranker-0.6B",
-}
-
-
-def detect_projects_root(workspace: Path) -> Path | None:
-    """Find the JetBrains projects folder containing `workspace` (e.g. IdeaProjects)."""
-    try:
-        ws = workspace.resolve()
-    except OSError:
-        ws = workspace
-    for parent in (ws, *ws.parents):
-        if parent.name.casefold() == "ideaprojects":
-            return parent if parent.is_dir() else None
-    return None
-
-
-def expected_models() -> dict:
-    """Models/options expected by the MCP layer from environment variables."""
-    raw_embed = os.environ.get(
-        "NPU_RAG_EMBED_MODEL", "qwen3-embedding-0.6b"
-    ).strip()
-    key = _EMBED_MODEL_ALIASES.get(raw_embed.lower()) or _EMBED_MODEL_ALIASES.get(raw_embed)
-    if key:
-        embed_name, embed_dim = _EMBED_MODEL_INFO[key]
-    else:
-        embed_name, embed_dim = (raw_embed or "Qwen3-Embedding-0.6B"), None
-    raw_rr = os.environ.get(
-        "NPU_RAG_RERANK_MODEL", "qwen3-reranker-0.6b"
-    ).strip()
-    rr_name = (
-        _RERANK_MODEL_NAMES.get(raw_rr.lower())
-        or _RERANK_MODEL_NAMES.get(raw_rr)
-        or raw_rr
-        or "Qwen3-Reranker-0.6B"
-    )
-    return {
-        "embed_name": embed_name,
-        "embed_dim": embed_dim,
-        "rerank_enabled": _env_bool("NPU_RAG_RERANK", True),
-        "rerank_name": rr_name,
-        "embed_enabled": _env_bool("NPU_RAG_EMBED", True),
-        "cache_enabled": _env_bool("NPU_RAG_RERANK_CACHE", True),
-        "cache_max": _env_int("NPU_RAG_RERANK_CACHE_MAX", 10000, 100, 1_000_000),
-    }
-
-
-def npuignore_info(workspace: Path) -> dict:
-    """Read-only summary of `.npuignore` (active rules + mtime)."""
-    path = Path(workspace) / ".npuignore"
-    info = {
-        "present": False,
-        "path": str(path),
-        "rules": 0,
-        "mtime": None,
-        "stale": False,
-        "error": None,
-    }
-    try:
-        st = path.stat()
-    except OSError:
-        return info
-    if not path.is_file():
-        return info
-    info["present"] = True
-    info["mtime"] = st.st_mtime
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        info["error"] = f"{type(exc).__name__}: {exc}"
-        return info
-    rules = 0
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        rules += 1
-    info["rules"] = rules
-    return info
-
-
-# ---------------------------------------------------------------------------
-# Windows process sampling (ctypes, no external packages)
-# ---------------------------------------------------------------------------
-
-if sys.platform == "win32":
-    TH32CS_SNAPPROCESS = 0x00000002
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-    class PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wt.DWORD),
-            ("cntUsage", wt.DWORD),
-            ("th32ProcessID", wt.DWORD),
-            ("th32DefaultHeapID", ctypes.c_void_p),
-            ("th32ModuleID", wt.DWORD),
-            ("cntThreads", wt.DWORD),
-            ("th32ParentProcessID", wt.DWORD),
-            ("pcPriClassBase", wt.LONG),
-            ("dwFlags", wt.DWORD),
-            ("szExeFile", wt.WCHAR * 260),
-        ]
-
-    class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
-        _fields_ = [
-            ("cb", wt.DWORD),
-            ("PageFaultCount", wt.DWORD),
-            ("PeakWorkingSetSize", ctypes.c_size_t),
-            ("WorkingSetSize", ctypes.c_size_t),
-            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-            ("PagefileUsage", ctypes.c_size_t),
-            ("PeakPagefileUsage", ctypes.c_size_t),
-            ("PrivateUsage", ctypes.c_size_t),
-        ]
-
-    class UNICODE_STRING(ctypes.Structure):
-        _fields_ = [
-            ("Length", wt.USHORT),
-            ("MaximumLength", wt.USHORT),
-            ("Buffer", wt.LPWSTR),
-        ]
-
-
-class ProcessSampler:
-    """Enumerates npu-encoder / npu-rag MCP processes and their memory/CPU."""
-
-    _CANDIDATE_EXES = {"python.exe", "pythonw.exe", "npu-encoder.exe"}
-
-    def __init__(self) -> None:
-        self._prev: dict[int, tuple[int, float]] = {}
-        self._ok = False
-        if sys.platform == "win32":
-            try:
-                k32 = ctypes.windll.kernel32
-                nt = ctypes.windll.ntdll
-                psapi = ctypes.windll.psapi
-                k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
-                k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
-                k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-                k32.Process32FirstW.restype = wt.BOOL
-                k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-                k32.Process32NextW.restype = wt.BOOL
-                k32.CloseHandle.argtypes = [wt.HANDLE]
-                k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-                k32.OpenProcess.restype = wt.HANDLE
-                k32.GetProcessTimes.argtypes = [
-                    wt.HANDLE,
-                    ctypes.POINTER(wt.FILETIME),
-                    ctypes.POINTER(wt.FILETIME),
-                    ctypes.POINTER(wt.FILETIME),
-                    ctypes.POINTER(wt.FILETIME),
-                ]
-                k32.GetProcessTimes.restype = wt.BOOL
-                psapi.GetProcessMemoryInfo.argtypes = [
-                    wt.HANDLE,
-                    ctypes.POINTER(PROCESS_MEMORY_COUNTERS_EX),
-                    wt.DWORD,
-                ]
-                psapi.GetProcessMemoryInfo.restype = wt.BOOL
-                nt.NtQueryInformationProcess.argtypes = [
-                    wt.HANDLE,
-                    wt.ULONG,
-                    ctypes.c_void_p,
-                    wt.ULONG,
-                    ctypes.POINTER(wt.ULONG),
-                ]
-                nt.NtQueryInformationProcess.restype = wt.LONG
-                self._k32, self._nt, self._psapi = k32, nt, psapi
-                self._ok = True
-            except Exception:
-                self._ok = False
-
-    def _get_cmdline(self, handle) -> str:
-        size = 2048
-        buf = ctypes.create_string_buffer(size)
-        retlen = wt.ULONG(0)
-        status = self._nt.NtQueryInformationProcess(handle, 60, buf, size, ctypes.byref(retlen))
-        if status != 0 and retlen.value > size:
-            size = int(retlen.value) + 32
-            buf = ctypes.create_string_buffer(size)
-            status = self._nt.NtQueryInformationProcess(handle, 60, buf, size, ctypes.byref(retlen))
-        if status != 0:
-            return ""
-        try:
-            us = UNICODE_STRING.from_buffer(buf)
-            return ctypes.wstring_at(us.Buffer, us.Length // 2)
-        except Exception:
-            return ""
-
-    @staticmethod
-    def _filetime_epoch(ft) -> float:
-        ticks = (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
-        return ticks / 10_000_000.0 - 11644473600.0
-
-    @staticmethod
-    def _filetime_u100(ft) -> int:
-        return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
-
-    def sample(self, health_pid: int | None = None) -> tuple[list[dict], dict | None]:
-        """Returns (relevant processes, engine process or None)."""
-        if not self._ok:
-            return [], None
-        now = time.time()
-        found: list[dict] = []
-        seen_pids: set[int] = set()
-        snap = self._k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if not snap or snap == INVALID_HANDLE_VALUE:
-            return [], None
-        try:
-            pe = PROCESSENTRY32W()
-            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = self._k32.Process32FirstW(snap, ctypes.byref(pe))
-            while ok:
-                pid = int(pe.th32ProcessID)
-                name = str(pe.szExeFile)
-                low = name.lower()
-                if pid and (low in self._CANDIDATE_EXES or (health_pid and pid == health_pid)):
-                    seen_pids.add(pid)
-                    h = self._k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-                    if h:
-                        try:
-                            cmd = self._get_cmdline(h)
-                            cmdlow = cmd.lower()
-                            role = None
-                            if low == "npu-encoder.exe" or (health_pid and pid == health_pid):
-                                role = "engine"
-                            elif "npu_rag_mcp" in cmdlow or "npu-rag-mcp" in cmdlow:
-                                role = "mcp"
-                            elif "tokenizer_helper.py" in cmdlow:
-                                role = "helper"
-                            if role is not None:
-                                pmc = PROCESS_MEMORY_COUNTERS_EX()
-                                pmc.cb = ctypes.sizeof(pmc)
-                                mem_ok = self._psapi.GetProcessMemoryInfo(
-                                    h, ctypes.byref(pmc), pmc.cb
-                                )
-                                c_time, e_time, k_time, u_time = (wt.FILETIME(), wt.FILETIME(),
-                                                                  wt.FILETIME(), wt.FILETIME())
-                                times_ok = self._k32.GetProcessTimes(
-                                    h, ctypes.byref(c_time), ctypes.byref(e_time),
-                                    ctypes.byref(k_time), ctypes.byref(u_time)
-                                )
-                                created = self._filetime_epoch(c_time) if times_ok else None
-                                total_u100 = (
-                                    self._filetime_u100(k_time) + self._filetime_u100(u_time)
-                                    if times_ok else 0
-                                )
-                                cpu_pct = None
-                                if times_ok and pid in self._prev:
-                                    prev_u100, prev_t = self._prev[pid]
-                                    dt = now - prev_t
-                                    if dt > 0.05:
-                                        cpu_pct = max(0.0, (total_u100 - prev_u100) / 1e7 / dt * 100.0)
-                                if times_ok:
-                                    self._prev[pid] = (total_u100, now)
-                                mem_mb = pmc.WorkingSetSize / 1048576.0 if mem_ok else 0.0
-                                priv_mb = pmc.PrivateUsage / 1048576.0 if mem_ok else 0.0
-                                found.append({
-                                    "pid": pid,
-                                    "ppid": int(pe.th32ParentProcessID),
-                                    "name": name,
-                                    "role": role,
-                                    "mem_mb": round(mem_mb, 1),
-                                    "private_mb": round(priv_mb, 1),
-                                    "cpu_pct": cpu_pct,
-                                    "created": created,
-                                    "uptime": max(0.0, now - created) if created else None,
-                                    "cmd": cmd,
-                                })
-                        finally:
-                            self._k32.CloseHandle(h)
-                ok = self._k32.Process32NextW(snap, ctypes.byref(pe))
-        finally:
-            self._k32.CloseHandle(snap)
-        # Drop stale CPU baselines.
-        self._prev = {pid: val for pid, val in self._prev.items() if pid in seen_pids}
-        engine = None
-        if health_pid:
-            for p in found:
-                if p["pid"] == health_pid:
-                    engine = p
-                    break
-        if engine is None:
-            for p in found:
-                if p["role"] == "engine":
-                    engine = p
-                    break
-        return found, engine
-
-
-# ---------------------------------------------------------------------------
-# Engine HTTP /health (read-only; never starts engine or NPU work)
-# ---------------------------------------------------------------------------
-
-class HealthChecker:
-    def __init__(self, base_url: str, timeout: float = 0.4) -> None:
-        self.base_url = base_url
-        self.timeout = timeout
-
-    def check(self) -> dict:
-        url = self.base_url + "/health"
-        started = time.perf_counter()
-        req = urllib.request.Request(url, headers={"Connection": "close", "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read(65536)
-                status = getattr(resp, "status", 200)
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            if not isinstance(data, dict) or not data.get("ok"):
-                return {"online": False, "timeout": False, "error": "некорректный /health", "data": None}
-            return {
-                "online": True,
-                "timeout": False,
-                "error": None,
-                "data": data,
-                "latency_ms": (time.perf_counter() - started) * 1000.0,
-            }
-        except Exception as exc:  # noqa: BLE001
-            reason = getattr(exc, "reason", exc)
-            text = str(reason)
-            is_timeout = "timed out" in text.lower() or "timeout" in text.lower()
-            return {"online": False, "timeout": is_timeout, "error": text, "data": None}
-
-
-# ---------------------------------------------------------------------------
-# engine.log parser (requests, latencies, lifecycle events)
-# ---------------------------------------------------------------------------
-
-_RE_REQ = re.compile(
-    r"^\[req\]\s+(\w+)\s+(\S+)(?:\s+count=(\d+))?\s+->\s+(\d+)\s+\(([^)]*)\)"
-)
-_RE_MS = re.compile(r"([\d.]+)\s*ms\b")
-_RE_NPU_MS = re.compile(r"\bnpu\s+([\d.]+)\s*ms\b")
-_RE_LOADED_MS = re.compile(r"loaded in\s+([\d.]+)\s+ms")
-_RE_LOADED_RR_MS = re.compile(r"loaded reranker in\s+([\d.]+)\s+ms")
-_RE_MODEL_NAME = re.compile(r'"model"\s*:\s*"([^"]+)"')
-
-
-class EngineLogMonitor:
-    MAX_READ = 4 * 1024 * 1024
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.ident: tuple[int, int] | None = None
-        self.offset = 0
-        self.pending = b""
-        self.stats: dict[str, dict] = {}
-        self.samples: dict[str, deque[float]] = {}
-        self.last_request: dict | None = None
-        self.last_event: dict | None = None
-        self._reset_stats()
-
-    @staticmethod
-    def _empty_kind() -> dict:
-        return {
-            "requests": 0, "errors": 0, "items": 0,
-            "total_ms": 0.0, "ms_count": 0,
-            "total_npu_ms": 0.0, "npu_count": 0,
-            "last_ms": None, "last_npu_ms": None, "last_count": 0,
-            "last_status": None, "last_at": None,
-        }
-
-    def _reset_stats(self) -> None:
-        self.stats = {
-            "search": self._empty_kind(),
-            "embed": self._empty_kind(),
-            "rerank": self._empty_kind(),
-        }
-        self.samples = {k: deque(maxlen=512) for k in self.stats}
-        self.last_request = None
-        self.last_event = None
-
-    def _parse(self, line: str, live: bool) -> None:
-        now = time.time()
-        if line.startswith("[req]"):
-            m = _RE_REQ.match(line)
-            if not m:
-                return
-            _method, path, count_s, status_s, inside = m.groups()
-            kind = path.strip("/").split("?", 1)[0]
-            if kind == "health":
-                return
-            status = int(status_s)
-            count = int(count_s) if count_s else 0
-            ms_m = _RE_MS.search(inside)
-            npu_m = _RE_NPU_MS.search(inside)
-            ms = float(ms_m.group(1)) if ms_m else None
-            npu_ms = float(npu_m.group(1)) if npu_m else None
-            st = self.stats.get(kind)
-            if st is not None:
-                st["requests"] += 1
-                if status >= 400:
-                    st["errors"] += 1
-                st["items"] += count
-                if ms is not None:
-                    st["total_ms"] += ms
-                    st["ms_count"] += 1
-                    series = self.samples.get(kind)
-                    if series is not None:
-                        series.append(ms)
-                if npu_ms is not None:
-                    st["total_npu_ms"] += npu_ms
-                    st["npu_count"] += 1
-                st["last_ms"] = ms
-                st["last_npu_ms"] = npu_ms
-                st["last_count"] = count
-                st["last_status"] = status
-                st["last_at"] = now if live else None
-            self.last_request = {
-                "kind": kind,
-                "count": count,
-                "status": status,
-                "ms": ms,
-                "npu_ms": npu_ms,
-                "at": now if live else None,
-            }
-            return
-
-        if not line.startswith("[npu-encoder]"):
-            return
-        body = line[len("[npu-encoder]"):].strip()
-        event = None
-        is_err = False
-        if body.startswith("loading model"):
-            event = "загрузка моделей..."
-        elif body.startswith("loaded reranker in "):
-            m = _RE_LOADED_RR_MS.search(body)
-            model_m = _RE_MODEL_NAME.search(body)
-            model = model_m.group(1) if model_m else "Reranker"
-            if m:
-                event = f"{model} загружен за {float(m.group(1)):.0f} мс"
-        elif body.startswith("loaded in "):
-            m = _RE_LOADED_MS.search(body)
-            model_m = _RE_MODEL_NAME.search(body)
-            model = model_m.group(1) if model_m else "Embedding"
-            if m:
-                event = f"{model} загружен за {float(m.group(1)):.0f} мс"
-        elif body.startswith("listening on "):
-            event = "движок слушает " + body[len("listening on "):].strip()
-        elif body.startswith("FAILED"):
-            event = body[:160]
-            is_err = True
-        elif body.startswith("NPU contexts"):
-            event = body
-        if event:
-            self.last_event = {"text": event, "at": now if live else None, "error": is_err}
-
-    def poll(self) -> bool:
-        try:
-            st = self.path.stat()
-        except OSError:
-            if self.ident is not None:
-                self.ident = None
-                self.offset = 0
-                self.pending = b""
-                self._reset_stats()
-            return False
-        ident = (int(st.st_dev), int(st.st_ino))
-        reset = ident != self.ident or st.st_size < self.offset
-        if reset:
-            self._reset_stats()
-            self.offset = 0
-            self.pending = b""
-            self.ident = ident
-        if not reset and st.st_size == self.offset:
-            return False
-        try:
-            with self.path.open("rb") as f:
-                if reset and st.st_size > self.MAX_READ:
-                    f.seek(st.st_size - self.MAX_READ)
-                    skip_partial = True
-                else:
-                    f.seek(self.offset)
-                    skip_partial = False
-                data = f.read()
-                self.offset = f.tell()
-        except OSError:
-            return False
-        live = not reset
-        if skip_partial and data:
-            nl = data.find(b"\n")
-            data = data[nl + 1:] if nl >= 0 else b""
-        self.pending += data
-        lines = self.pending.split(b"\n")
-        self.pending = lines.pop()
-        for raw in lines:
-            text = raw.decode("utf-8", errors="replace").rstrip("\r")
-            if text:
-                self._parse(text, live)
-        return True
-
-    def snapshot(self) -> dict:
-        stats: dict[str, dict] = {}
-        for kind, values in self.stats.items():
-            item = dict(values)
-            series = self.samples.get(kind)
-            data = list(series) if series is not None else []
-            item["p50_ms"] = percentile(data, 50)
-            item["p90_ms"] = percentile(data, 90)
-            item["p99_ms"] = percentile(data, 99)
-            item["recent_ms"] = data[-24:]
-            stats[kind] = item
-        return {
-            "stats": stats,
-            "last_request": dict(self.last_request) if self.last_request else None,
-            "last_event": dict(self.last_event) if self.last_event else None,
-        }
-
-
-# ---------------------------------------------------------------------------
-# Index statistics (read-only sqlite + vectors sidecar header)
-# ---------------------------------------------------------------------------
-
-class IndexMonitor:
-    def __init__(
-        self,
-        workspace: Path,
-        home: Path,
-        refresh_seconds: float = 2.5,
-        index_dir: Path | None = None,
-    ) -> None:
-        self.workspace = workspace
-        self.index_dir = index_dir or (home / "indexes" / workspace_key(workspace))
-        self.db_path = self.index_dir / "index.sqlite"
-        self.vec_path = self.index_dir / "vectors.bin"
-        self.refresh_seconds = refresh_seconds
-        self._last_refresh = 0.0
-        self._cache: dict | None = None
-
-    @staticmethod
-    def _read_vec_header(path: Path) -> tuple[int, int] | None:
-        try:
-            with path.open("rb") as f:
-                head = f.read(32)
-            if len(head) < 32:
-                return None
-            magic, _version, dim, count, _flags, _reserved = struct.unpack("<8sIIIIQ", head)
-            if magic != b"NPUVEC1\x00":
-                return None
-            return int(dim), int(count)
-        except OSError:
-            return None
-
-    def _collect(self) -> dict:
-        info = {
-            "present": False,
-            "workspace": str(self.workspace),
-            "index_dir": str(self.index_dir),
-            "files": 0,
-            "chunks": 0,
-            "source_bytes": 0,
-            "vectors": None,
-            "vec_dim": None,
-            "embed_model": "",
-            "embed_dim": None,
-            "rerank_cache": None,
-            "rerank_cache_reused": None,
-            "rerank_cache_max": expected_models()["cache_max"],
-            "rerank_cache_enabled": expected_models()["cache_enabled"],
-            "rerank_cache_last_hit": None,
-            "db_bytes": 0,
-            "vectors_bytes": 0,
-            "dir_bytes": 0,
-            "updated_at": None,
-            "scan_finished_at": None,
-            "npuignore": npuignore_info(self.workspace),
-            "empty": False,
-            "rebuild_hint": False,
-            "error": None,
-        }
-        if not self.db_path.exists():
-            return info
-        try:
-            info["db_bytes"] = self.db_path.stat().st_size
-        except OSError:
-            pass
-        try:
-            uri = "file:" + self.db_path.resolve().as_posix() + "?mode=ro"
-            con = sqlite3.connect(uri, uri=True, timeout=1.0)
-            try:
-                meta = {str(k): str(v) for k, v in con.execute("SELECT key, value FROM meta")}
-                info["present"] = True
-                info["files"] = int(con.execute("SELECT COUNT(*) FROM files").fetchone()[0])
-                info["chunks"] = int(con.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
-                info["source_bytes"] = int(
-                    con.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0]
-                )
-                try:
-                    row = con.execute(
-                        "SELECT COUNT(*), "
-                        "COALESCE(SUM(CASE WHEN last_used_at > created_at + 0.001 "
-                        "THEN 1 ELSE 0 END), 0), "
-                        "MAX(CASE WHEN last_used_at > created_at + 0.001 "
-                        "THEN last_used_at END) "
-                        "FROM rerank_cache"
-                    ).fetchone()
-                    info["rerank_cache"] = int(row[0] or 0)
-                    info["rerank_cache_reused"] = int(row[1] or 0)
-                    info["rerank_cache_last_hit"] = (
-                        float(row[2]) if row[2] is not None else None
-                    )
-                except sqlite3.Error:
-                    info["rerank_cache"] = None
-            finally:
-                con.close()
-            info["embed_model"] = meta.get("embed_model", "")
-            try:
-                dim = int(meta.get("embed_dim", "") or 0)
-                info["embed_dim"] = dim or None
-            except ValueError:
-                pass
-            stamps = []
-            for key in ("embed_updated_at", "last_scan_finished_at"):
-                try:
-                    val = float(meta.get(key, "") or 0)
-                    if val > 0:
-                        stamps.append(val)
-                except ValueError:
-                    pass
-            if stamps:
-                info["updated_at"] = max(stamps)
-            try:
-                scan_ts = float(meta.get("last_scan_finished_at", "") or 0)
-                if scan_ts > 0:
-                    info["scan_finished_at"] = scan_ts
-            except ValueError:
-                pass
-        except Exception as exc:  # noqa: BLE001
-            info["error"] = f"{type(exc).__name__}: {exc}"
-        if self.vec_path.exists():
-            try:
-                info["vectors_bytes"] = self.vec_path.stat().st_size
-            except OSError:
-                pass
-            hdr = self._read_vec_header(self.vec_path)
-            if hdr:
-                info["vec_dim"], info["vectors"] = hdr
-        try:
-            if self.index_dir.is_dir():
-                info["dir_bytes"] = sum(
-                    f.stat().st_size
-                    for f in self.index_dir.rglob("*")
-                    if f.is_file()
-                )
-        except OSError:
-            pass
-        ign = info["npuignore"]
-        if ign.get("present") and not ign.get("error"):
-            scan_ts = info.get("scan_finished_at")
-            ign["stale"] = bool(
-                scan_ts and ign.get("mtime")
-                and float(ign["mtime"]) > float(scan_ts) + 0.001
-            )
-        empty = bool(info["present"]) and info["files"] == 0 and info["chunks"] == 0
-        info["empty"] = empty
-        info["rebuild_hint"] = bool(empty and info.get("scan_finished_at"))
-        return info
-
-    def get(self) -> dict:
-        now = time.time()
-        if self._cache is None or now - self._last_refresh >= self.refresh_seconds:
-            self._cache = self._collect()
-            self._last_refresh = now
-        return self._cache
-
-
-# ---------------------------------------------------------------------------
-# Collector (background snapshot builder)
-# ---------------------------------------------------------------------------
-
-class Collector:
-    def __init__(
-        self,
-        workspace: Path,
-        interval: float = 1.0,
-        projects_root: Path | None = None,
-    ) -> None:
-        self.workspace = workspace
-        self.home = data_home()
-        self.url = engine_url()
-        self.interval = interval
-        if projects_root is not None:
-            self.projects_root: Path | None = Path(projects_root).expanduser().resolve()
-        else:
-            self.projects_root = detect_projects_root(workspace)
-        self.proc_sampler = ProcessSampler()
-        self.health = HealthChecker(self.url, timeout=0.4)
-        self.log = EngineLogMonitor(self.home / "engine.log")
-        self.index = IndexMonitor(workspace, self.home)
-        initial_key = workspace_key(workspace)
-        self._primary_key: str = initial_key
-        self._selected_key: str = initial_key
-        self._monitors: dict[str, IndexMonitor] = {initial_key: self.index}
-        self._last_discovery = 0.0
-        self._discovery_interval = 5.0
-        self._health_result: dict = {"online": False, "timeout": False,
-                                     "error": "ещё не проверялось", "data": None}
-        self._last_good_health: dict | None = None
-        self._next_health_at = 0.0
-        self._health_every = max(1.5, interval * 2.0)
-
-    @staticmethod
-    def _read_index_workspace(db_path: Path) -> str | None:
-        try:
-            uri = "file:" + db_path.resolve().as_posix() + "?mode=ro"
-            con = sqlite3.connect(uri, uri=True, timeout=1.0)
-            try:
-                row = con.execute(
-                    "SELECT value FROM meta WHERE key='workspace'"
-                ).fetchone()
-            finally:
-                con.close()
-            return str(row[0]) if row and row[0] else None
-        except Exception:  # noqa: BLE001
-            return None
-
-    def _discover_indexes(self, force: bool = False) -> None:
-        now = time.time()
-        if not force and now - self._last_discovery < self._discovery_interval:
-            return
-        self._last_discovery = now
-        # key -> (workspace path, explicit index dir or None for expected default)
-        desired: dict[str, tuple[Path, Path | None]] = {}
-        if self.projects_root is not None:
-            try:
-                for child in self.projects_root.iterdir():
-                    if not child.is_dir() or child.name.startswith("."):
-                        continue
-                    try:
-                        resolved = child.resolve()
-                    except OSError:
-                        resolved = child
-                    desired[workspace_key(resolved)] = (resolved, None)
-            except OSError:
-                pass
-        root = self.home / "indexes"
-        try:
-            children = list(root.iterdir()) if root.exists() else []
-        except OSError:
-            children = []
-        for child in children:
-            if not child.is_dir():
-                continue
-            db_path = child / "index.sqlite"
-            if not db_path.exists():
-                continue
-            key = child.name
-            if key in desired:
-                desired[key] = (desired[key][0], child)
-            else:
-                ws_raw = self._read_index_workspace(db_path)
-                ws_path = Path(ws_raw) if ws_raw else Path(child.name)
-                try:
-                    resolved_ws = ws_path.expanduser().resolve()
-                except OSError:
-                    resolved_ws = ws_path
-                if resolved_ws == Path.home().resolve() or resolved_ws.parent == resolved_ws:
-                    continue  # never list accidental home/drive-root indexes
-                desired[key] = (ws_path, child)
-        if self._selected_key not in desired:
-            cur = self._monitors.get(self._selected_key)
-            ws_path = cur.workspace if cur is not None else self.workspace
-            desired[self._selected_key] = (ws_path, None)
-        for key in list(self._monitors):
-            if key not in desired:
-                del self._monitors[key]
-        for key, (ws_path, idx_dir) in desired.items():
-            if key in self._monitors:
-                continue
-            index_dir = idx_dir or (self.home / "indexes" / key)
-            self._monitors[key] = IndexMonitor(
-                ws_path, self.home, refresh_seconds=5.0, index_dir=index_dir
-            )
-
-    def select_workspace(self, key: str) -> None:
-        if key in self._monitors:
-            self._selected_key = key
-        else:
-            # The key may have appeared in a snapshot just before re-discovery.
-            self._discover_indexes(force=True)
-            if key in self._monitors:
-                self._selected_key = key
-
-    def _build_workspaces(
-        self, infos: dict[str, dict], exp: dict
-    ) -> list[dict]:
-        names: dict[str, str] = {}
-        for key, info in infos.items():
-            ws = str(info.get("workspace") or key)
-            p = Path(ws)
-            names[key] = p.name or ws or key[:8]
-        counts = Counter(names.values())
-        for key, info in infos.items():
-            if counts[names[key]] > 1:
-                p = Path(str(info.get("workspace") or key))
-                if p.parent.name:
-                    names[key] = f"{p.parent.name}/{p.name}"
-        counts = Counter(names.values())
-        for key, info in infos.items():
-            if counts[names[key]] > 1:
-                names[key] = str(info.get("workspace") or key)
-        items: list[dict] = []
-        for key, info in infos.items():
-            chunks = int(info.get("chunks") or 0)
-            files = int(info.get("files") or 0)
-            vectors = info.get("vectors")
-            if vectors is None or chunks <= 0:
-                coverage = None
-            else:
-                coverage = 100.0 * int(vectors) / chunks
-            ws_raw = str(info.get("workspace") or "")
-            try:
-                ws_exists = bool(ws_raw) and Path(ws_raw).is_dir()
-            except OSError:
-                ws_exists = False
-            orphan = bool(info.get("present")) and not ws_exists and key != self._primary_key
-            ign = info.get("npuignore") if isinstance(info.get("npuignore"), dict) else {}
-            warn = False
-            if info.get("present"):
-                if info.get("error"):
-                    warn = True
-                if vectors is None and chunks > 0:
-                    warn = True
-                elif vectors is not None and chunks and int(vectors) < chunks:
-                    warn = True
-                model = str(info.get("embed_model") or "")
-                if model and exp["embed_name"] and model != exp["embed_name"]:
-                    warn = True
-                dim = info.get("embed_dim") or info.get("vec_dim")
-                if dim and exp["embed_dim"]:
-                    try:
-                        if int(dim) != int(exp["embed_dim"]):
-                            warn = True
-                    except (TypeError, ValueError):
-                        pass
-            if orphan or ign.get("stale") or info.get("empty"):
-                warn = True
-            items.append({
-                "key": key,
-                "workspace": ws_raw,
-                "name": names[key],
-                "files": files,
-                "chunks": chunks,
-                "vectors": int(vectors) if vectors is not None else None,
-                "coverage": coverage,
-                "embed_model": str(info.get("embed_model") or ""),
-                "embed_dim": info.get("vec_dim") or info.get("embed_dim"),
-                "updated_at": info.get("updated_at"),
-                "scan_finished_at": info.get("scan_finished_at"),
-                "present": bool(info.get("present")),
-                "orphan": orphan,
-                "empty": bool(info.get("empty")),
-                "index_bytes": int(info.get("dir_bytes") or 0),
-                "npuignore": ign,
-                "warn": warn,
-                "selected": key == self._selected_key,
-            })
-        items.sort(key=lambda it: (it["name"].casefold(), it["workspace"].casefold()))
-        return items
-
-    def _check_health(self, force: bool = False) -> dict:
-        now = time.time()
-        if force or now >= self._next_health_at:
-            result = self.health.check()
-            self._health_result = result
-            if result.get("online"):
-                self._last_good_health = {
-                    "data": result["data"],
-                    "at": time.time(),
-                }
-                self._next_health_at = time.time() + self._health_every
-            else:
-                # If a request is in progress, /health is queued behind it;
-                # retry a bit sooner so the status returns to online promptly.
-                delay = 1.1 if result.get("timeout") else 1.5
-                self._next_health_at = time.time() + delay
-        return self._health_result
-
-    def request_health_soon(self) -> None:
-        self._next_health_at = 0.0
-
-    @staticmethod
-    def _config_checks(
-        health: dict | None,
-        index_info: dict | None,
-        state: str,
-        orphan: bool = False,
-    ) -> dict:
-        exp = expected_models()
-        issues: list[str] = []
-        checked = False
-        if isinstance(health, dict) and health:
-            checked = True
-            model = str(health.get("model") or "")
-            if not exp["embed_enabled"]:
-                issues.append("движок запущен, но NPU_RAG_EMBED=0")
-            elif exp["embed_name"] and model and model != exp["embed_name"]:
-                issues.append(
-                    f"движок: {model}, ожидается {exp['embed_name']} "
-                    "(NPU_RAG_EMBED_MODEL)"
-                )
-            exp_dim = exp["embed_dim"]
-            hdim = health.get("dim")
-            if exp_dim and hdim:
-                try:
-                    if int(hdim) != int(exp_dim):
-                        issues.append(f"движок: dim {hdim}, ожидается {exp_dim}")
-                except (TypeError, ValueError):
-                    pass
-            rr = health.get("reranker")
-            rr_loaded = isinstance(rr, dict) and bool(rr.get("loaded"))
-            if exp["rerank_enabled"]:
-                if not rr_loaded:
-                    issues.append("реранкер не загружен (NPU_RAG_RERANK=1)")
-                else:
-                    rr_model = str(rr.get("model") or "")
-                    if rr_model and rr_model != exp["rerank_name"]:
-                        issues.append(
-                            f"реранкер: {rr_model}, ожидается {exp['rerank_name']} "
-                            "(NPU_RAG_RERANK_MODEL)"
-                        )
-                    ctx = health.get("npu_contexts")
-                    if ctx is None:
-                        ctx = health.get("contexts")
-                    if (health.get("arch") == "qwen3" and ctx is not None
-                            and int(ctx) != 1):
-                        issues.append(
-                            f"контекстов NPU: {ctx}, ожидается 1 (общий для Qwen3)"
-                        )
-            elif rr_loaded:
-                issues.append("реранкер загружен, но NPU_RAG_RERANK=0")
-        if isinstance(index_info, dict) and not index_info.get("present"):
-            if index_info.get("workspace"):
-                checked = True
-                err = index_info.get("error")
-                if err:
-                    issues.append(f"индекс: {err}")
-                else:
-                    issues.append(
-                        f"индекс не найден — запустите rag_index для "
-                        f"{Path(str(index_info.get('workspace'))).name or 'workspace'}"
-                    )
-        if isinstance(index_info, dict) and index_info.get("present"):
-            checked = True
-            im = str(index_info.get("embed_model") or "")
-            if im and exp["embed_name"] and im != exp["embed_name"]:
-                issues.append(
-                    f"индекс: {im}, ожидается {exp['embed_name']} — нужен пересчёт"
-                )
-            idim = index_info.get("embed_dim") or index_info.get("vec_dim")
-            if exp["embed_dim"] and idim:
-                try:
-                    if int(idim) != int(exp["embed_dim"]):
-                        issues.append(
-                            f"индекс: dim {idim}, ожидается {exp['embed_dim']}"
-                        )
-                except (TypeError, ValueError):
-                    pass
-            if orphan:
-                issues.append(
-                    "индекс осиротевший (workspace не найден) — "
-                    "удалите: rag_cleanup confirm=true"
-                )
-            chunks_n = int(index_info.get("chunks") or 0)
-            vectors_n = index_info.get("vectors")
-            if chunks_n > 0 and vectors_n is None:
-                issues.append(
-                    f"индекс: нет vectors.bin при {chunks_n} чанках — "
-                    "дождитесь бэкфилла или запустите rag_index (rebuild)"
-                )
-            elif chunks_n > 0 and vectors_n is not None:
-                try:
-                    if int(vectors_n) < chunks_n:
-                        issues.append(
-                            f"индекс: покрытие векторов {int(vectors_n)}/{chunks_n} — "
-                            "бэкфилл не завершён"
-                        )
-                except (TypeError, ValueError):
-                    pass
-            if index_info.get("empty") and not orphan:
-                if index_info.get("rebuild_hint"):
-                    issues.append(
-                        "индекс пуст после сброса — идёт rebuild/скан; "
-                        "проверьте rag_status"
-                    )
-                else:
-                    issues.append(
-                        "индекс пуст — идёт первичный скан или нечего индексировать"
-                    )
-            ign = index_info.get("npuignore")
-            if isinstance(ign, dict) and ign.get("present"):
-                if ign.get("error"):
-                    issues.append(f".npuignore: ошибка чтения ({ign['error']})")
-                elif ign.get("stale"):
-                    issues.append(
-                        ".npuignore изменён после индексации — запустите "
-                        "rag_index (force), чтобы убрать игнорируемые файлы из индекса"
-                    )
-        if state in ("busy", "starting") and not health:
-            checked = False
-        return {
-            "checked": checked,
-            "issues": issues,
-            "expected": exp,
-        }
-
-    def collect(self, force_health: bool = False) -> dict:
-        ts = time.time()
-        hres = self._check_health(force=force_health)
-        online = bool(hres.get("online"))
-        health_data = hres.get("data") if online else None
-        health_pid = None
-        if isinstance(health_data, dict):
-            try:
-                health_pid = int(health_data.get("pid") or 0) or None
-            except (TypeError, ValueError):
-                health_pid = None
-        procs, engine_proc = self.proc_sampler.sample(health_pid)
-        if (not online and engine_proc is not None
-                and self._last_good_health is not None
-                and isinstance(self._last_good_health.get("data"), dict)
-                and self._last_good_health["data"].get("pid") == engine_proc.get("pid")):
-            # Busy/starting process: reuse recent health details only if the PID matches.
-            if ts - self._last_good_health.get("at", 0) <= 60:
-                health_data = self._last_good_health["data"]
-
-        if online:
-            state = "online"
-        elif engine_proc is not None:
-            state = "busy" if hres.get("timeout") else "starting"
-        else:
-            state = "offline"
-            self._last_good_health = None
-
-        try:
-            self.log.poll()
-        except Exception:
-            pass
-        try:
-            self._discover_indexes()
-        except Exception:
-            pass
-        exp = expected_models()
-        infos: dict[str, dict] = {}
-        for key, mon in list(self._monitors.items()):
-            mon.refresh_seconds = 2.5 if key == self._selected_key else 5.0
-            try:
-                infos[key] = mon.get()
-            except Exception as exc:  # noqa: BLE001
-                infos[key] = {
-                    "present": False,
-                    "workspace": str(mon.workspace),
-                    "error": f"{type(exc).__name__}: {exc}",
-                }
-        selected_mon = self._monitors.get(self._selected_key)
-        if selected_mon is None:
-            selected_mon = IndexMonitor(self.workspace, self.home)
-            self._monitors[self._selected_key] = selected_mon
-            infos[self._selected_key] = selected_mon.get()
-        self.index = selected_mon
-        index_info = infos.get(self._selected_key) or selected_mon.get()
-        workspaces = self._build_workspaces(infos, exp)
-
-        mcp_procs = [p for p in procs if p.get("role") in ("mcp", "helper")]
-        mcp_mem = sum(float(p.get("mem_mb") or 0.0) for p in mcp_procs)
-        mcp_cpus = [float(p["cpu_pct"]) for p in mcp_procs if p.get("cpu_pct") is not None]
-        mcp_cpu = sum(mcp_cpus) if mcp_cpus else None
-        engine_mem = float(engine_proc.get("mem_mb") or 0.0) if engine_proc else 0.0
-        engine_cpu = engine_proc.get("cpu_pct") if engine_proc else None
-        total_cpu_vals = list(mcp_cpus)
-        if engine_cpu is not None:
-            total_cpu_vals.append(float(engine_cpu))
-        total_cpu = sum(total_cpu_vals) if total_cpu_vals else None
-
-        log_info = self.log.snapshot()
-        selected_item = next(
-            (it for it in workspaces if it.get("key") == self._selected_key), None
-        )
-        orphan_selected = bool(selected_item.get("orphan")) if selected_item else False
-        orphan_items = [it for it in workspaces if it.get("orphan")]
-        cleanup = {
-            "count": len(orphan_items),
-            "bytes": sum(int(it.get("index_bytes") or 0) for it in orphan_items),
-            "indexes": [
-                {
-                    "key": it["key"],
-                    "name": it.get("name"),
-                    "workspace": it.get("workspace"),
-                    "bytes": int(it.get("index_bytes") or 0),
-                }
-                for it in orphan_items
-            ],
-        }
-        checks = self._config_checks(
-            health_data, index_info, state, orphan=orphan_selected
-        )
-        return {
-            "ts": time.time(),
-            "state": state,
-            "checks": checks,
-            "state_error": hres.get("error"),
-            "health_latency_ms": hres.get("latency_ms"),
-            "health": health_data,
-            "engine_proc": engine_proc,
-            "mcp_count": len(mcp_procs),
-            "mcp_mem_mb": round(mcp_mem, 1),
-            "mcp_cpu_pct": mcp_cpu,
-            "total_mem_mb": round(engine_mem + mcp_mem, 1),
-            "total_cpu_pct": total_cpu,
-            "index": index_info,
-            "workspaces": workspaces,
-            "cleanup": cleanup,
-            "selected_workspace": str(index_info.get("workspace") or self.workspace),
-            "log": log_info,
-            "url": self.url,
-            "workspace": str(self.workspace),
-        }
-
-
-class CollectorThread(threading.Thread):
-    def __init__(self, collector: Collector, interval: float, out_q: queue.Queue) -> None:
-        super().__init__(name="npu-rag-collector", daemon=True)
-        self.collector = collector
-        self.interval = max(0.25, interval)
-        self.out_q = out_q
-        self._stop = threading.Event()
-        self._wake = threading.Event()
-
-    def stop(self) -> None:
-        self._stop.set()
-        self._wake.set()
-
-    def refresh(self) -> None:
-        self.collector.request_health_soon()
-        self._wake.set()
-
-    def run(self) -> None:
-        while not self._stop.is_set():
-            started = time.perf_counter()
-            try:
-                snap = self.collector.collect()
-            except Exception as exc:  # noqa: BLE001
-                snap = {
-                    "ts": time.time(),
-                    "state": "error",
-                    "state_error": f"{type(exc).__name__}: {exc}",
-                    "checks": {"checked": False, "issues": [], "expected": expected_models()},
-                    "health": None,
-                    "health_latency_ms": None,
-                    "engine_proc": None,
-                    "mcp_count": 0,
-                    "mcp_mem_mb": 0.0,
-                    "mcp_cpu_pct": None,
-                    "total_mem_mb": 0.0,
-                    "total_cpu_pct": None,
-                    "index": {"present": False},
-                    "workspaces": [],
-                    "cleanup": {"count": 0, "bytes": 0, "indexes": []},
-                    "selected_workspace": str(self.collector.workspace),
-                    "log": {"stats": {}, "last_request": None, "last_event": None},
-                    "url": self.collector.url,
-                    "workspace": str(self.collector.workspace),
-                }
-            try:
-                self.out_q.put_nowait(snap)
-            except queue.Full:
-                try:
-                    self.out_q.get_nowait()
-                except queue.Empty:
-                    pass
-                try:
-                    self.out_q.put_nowait(snap)
-                except queue.Full:
-                    pass
-            elapsed = time.perf_counter() - started
-            wait = self.interval - elapsed
-            if wait > 0:
-                self._wake.wait(wait)
-            self._wake.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1908,6 +601,7 @@ class MonitorApp:
         workspace: Path,
         interval: float,
         tray_ready: bool,
+        history: HistoryStore | None = None,
     ) -> None:
         self.root = root
         self.collector = collector
@@ -1918,13 +612,24 @@ class MonitorApp:
         self.workspace = workspace
         self.interval = interval
         self.tray_ready = tray_ready
+        self.history = history if history is not None else HistoryStore()
+        self.alerts = AlertEngine(
+            enabled=_env_bool("NPU_RAG_MONITOR_ALERTS", True)
+        )
         self._hidden = False
         self._closing = False
+        self._paused = False
         self._last_snap: dict | None = None
         self._last_tip = ""
         self._ws_rows: dict[str, dict] = {}
         self._ws_order: list[str] = []
         self._ws_empty_lbl = None
+        self._ws_items_last: list[dict] = []
+        self._ws_filter = ""
+        self._checks_lines: list[str] = []
+        self._hist_window = 3600.0
+        self._hist_last_draw = 0.0
+        self._alert_clear_job = None
 
         self.scale = 1.0
         try:
@@ -1982,10 +687,31 @@ class MonitorApp:
         self.sub_var = tk.StringVar(value="сбор статистики…")
         tk.Label(header, textvariable=self.sub_var, bg=BG, fg=MUTED,
                  font=self.f_small, anchor="w").pack(fill="x", pady=(3, 0))
+        self.alert_var = tk.StringVar(value="")
+        self.alert_lbl = tk.Label(header, textvariable=self.alert_var, bg=BG,
+                                  fg=WARN, font=self.f_small, anchor="w",
+                                  justify="left")
+        self.alert_lbl.pack(fill="x", pady=(1, 0))
 
         # Workspaces card (clickable, scrollable list)
         self.ws_title = tk.StringVar(value="WORKSPACE")
         ws_card = self._card(main, self.ws_title)
+        ws_tools = tk.Frame(ws_card, bg=CARD)
+        ws_tools.pack(fill="x", pady=(0, 4))
+        self.ws_filter_var = tk.StringVar(value="")
+        ws_filter = tk.Entry(
+            ws_tools, textvariable=self.ws_filter_var, bg=BG, fg=TEXT,
+            insertbackground=TEXT, relief="flat", font=self.f_small,
+        )
+        ws_filter.pack(side="left", fill="x", expand=True, ipady=2)
+        ws_filter.insert(0, "")
+        self.ws_filter_var.trace_add("write", self._on_filter_change)
+        self.pause_var = tk.StringVar(value="⏸ пауза")
+        tk.Button(
+            ws_tools, textvariable=self.pause_var, command=self._toggle_pause,
+            bg=BG, fg=TEXT, activebackground=ROW_HOVER, activeforeground=TEXT,
+            relief="flat", font=self.f_small, padx=8, pady=1, bd=0,
+        ).pack(side="right", padx=(6, 0))
         self.ws_wrap = tk.Frame(ws_card, bg=CARD)
         self.ws_wrap.pack(fill="x")
         self.ws_wrap.grid_columnconfigure(0, weight=1)
@@ -2028,6 +754,8 @@ class MonitorApp:
             wraplength=int(500 * self.scale),
         )
         self.checks_lbl.pack(fill="x")
+        self.checks_lbl.configure(cursor="hand2")
+        self.checks_lbl.bind("<Button-1>", self._copy_problem)
 
         # Index card
         ws_name = self.workspace.name or str(self.workspace)
@@ -2089,6 +817,25 @@ class MonitorApp:
         self.last_ev_lbl = tk.Label(req, textvariable=self.last_ev_var, bg=CARD,
                                     fg=MUTED, font=self.f_small, anchor="w")
         self.last_ev_lbl.pack(fill="x", pady=(2, 0))
+
+        # History card
+        hist = self._card(main, "ИСТОРИЯ")
+        hist_top = tk.Frame(hist, bg=CARD)
+        hist_top.pack(fill="x")
+        self.hist_info_var = tk.StringVar(value="накопление истории…")
+        tk.Label(hist_top, textvariable=self.hist_info_var, bg=CARD, fg=MUTED,
+                 font=self.f_small, anchor="w").pack(side="left", fill="x", expand=True)
+        self.hist_range_var = tk.StringVar(value="1 ч")
+        tk.Button(
+            hist_top, textvariable=self.hist_range_var, command=self._toggle_hist_range,
+            bg=BG, fg=TEXT, activebackground=ROW_HOVER, activeforeground=TEXT,
+            relief="flat", font=self.f_small, padx=8, pady=0, bd=0,
+        ).pack(side="right")
+        self.hist_canvas = tk.Canvas(
+            hist, bg=CARD, highlightthickness=0, bd=0,
+            height=max(48, int(round(64 * self.scale))),
+        )
+        self.hist_canvas.pack(fill="x", pady=(3, 0))
 
         # Processes card
         procs = self._card(main, "ПРОЦЕССЫ NPU-RAG")
@@ -2210,15 +957,210 @@ class MonitorApp:
         except Exception:
             pass
 
+    def _on_filter_change(self, *_args) -> None:
+        self._ws_filter = self.ws_filter_var.get()
+        if self._ws_items_last:
+            self._render_workspaces(self._ws_items_last)
+
+    def _toggle_pause(self) -> None:
+        self._paused = not self._paused
+        try:
+            self.collector_thread.set_paused(self._paused)
+        except Exception:
+            pass
+        self.pause_var.set("▶ продолжить" if self._paused else "⏸ пауза")
+        if not self._paused:
+            try:
+                self.collector_thread.refresh()
+            except Exception:
+                pass
+
+    def _toggle_hist_range(self) -> None:
+        self._hist_window = 86400.0 if self._hist_window <= 3600.0 else 3600.0
+        self.hist_range_var.set("24 ч" if self._hist_window >= 86400.0 else "1 ч")
+        self._draw_history()
+
+    def _copy_problem(self, _event=None) -> None:
+        lines = [ln.strip() for ln in self._checks_lines if ln.strip()]
+        if not lines:
+            return
+        pick = ""
+        for ln in lines:
+            if "⚠" in ln and "rag_doctor:" not in ln:
+                pick = ln
+                break
+        if not pick:
+            pick = lines[0]
+        pick = pick.lstrip("⚠").strip()
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(pick)
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        self._set_alert("info", "скопировано: " + clip_middle(pick, 120), transient=True)
+
+    def _set_alert(self, level: str, text: str, transient: bool = False) -> None:
+        color = {"error": ERROR, "warn": WARN, "info": ACCENT}.get(level, MUTED)
+        self.alert_var.set(text)
+        self.alert_lbl.config(fg=color)
+        if self._alert_clear_job is not None:
+            try:
+                self.root.after_cancel(self._alert_clear_job)
+            except Exception:
+                pass
+            self._alert_clear_job = None
+        if transient:
+            self._alert_clear_job = self.root.after(3000, self._clear_transient_alert)
+
+    def _clear_transient_alert(self) -> None:
+        self._alert_clear_job = None
+        self.alert_var.set("")
+
+    def _handle_alerts(self, snap: dict) -> None:
+        try:
+            alerts = self.alerts.update(snap)
+        except Exception:
+            return
+        for alert in alerts:
+            self._set_alert(alert.level, f"⚠ {alert.title}: {alert.text}")
+            try:
+                self.tray.notify(alert.title, alert.text)
+            except Exception:
+                pass
+
+    def _maybe_draw_history(self, snap: dict) -> None:
+        now = time.time()
+        if now - self._hist_last_draw < 5.0:
+            return
+        self._hist_last_draw = now
+        self._draw_history()
+
+    def _draw_history(self) -> None:
+        c = self.hist_canvas
+        try:
+            c.delete("all")
+            w = max(220, int(c.winfo_width()))
+            h = max(44, int(c.winfo_height()))
+        except tk.TclError:
+            return
+        try:
+            samples = self.history.read(since_seconds=self._hist_window)
+        except Exception:
+            samples = []
+        if len(samples) < 2:
+            c.create_text(
+                8, h // 2, anchor="w", text="история: пока мало данных",
+                fill=MUTED, font=self.f_small,
+            )
+            self.hist_info_var.set(f"история {self.hist_range_var.get()}: 0 точек")
+            return
+        now = time.time()
+        t0 = now - self._hist_window
+        left, right, top, bottom = 6, w - 6, 6, h - 8
+        plot_w = max(1, right - left)
+        plot_h = max(1, bottom - top)
+
+        def x_of(ts: float) -> float:
+            return left + max(0.0, min(1.0, (ts - t0) / self._hist_window)) * plot_w
+
+        # subtle baseline
+        c.create_line(left, bottom, right, bottom, fill=BORDER)
+
+        # coverage (%) — green
+        cov_pts = []
+        for s in samples:
+            cov = s.get("coverage")
+            if cov is None:
+                continue
+            try:
+                ts = float(s.get("ts") or 0)
+                y = bottom - max(0.0, min(100.0, float(cov))) / 100.0 * plot_h
+            except (TypeError, ValueError):
+                continue
+            cov_pts.append((x_of(ts), y))
+        if len(cov_pts) >= 2:
+            flat = [v for p in cov_pts for v in p]
+            c.create_line(*flat, fill=ACCENT, width=1.4, tag="coverage")
+        elif cov_pts:
+            c.create_oval(cov_pts[0][0] - 2, cov_pts[0][1] - 2,
+                          cov_pts[0][0] + 2, cov_pts[0][1] + 2,
+                          fill=ACCENT, outline=ACCENT)
+
+        # latency (ms) — blue, scaled to max in window
+        lat_vals = []
+        for s in samples:
+            v = s.get("search_ms")
+            if v is None:
+                continue
+            try:
+                lat_vals.append((float(s.get("ts") or 0), float(v)))
+            except (TypeError, ValueError):
+                continue
+        lat_max = max((v for _, v in lat_vals), default=0.0)
+        if lat_max <= 0:
+            lat_max = 1000.0
+        if len(lat_vals) >= 2:
+            flat = []
+            for ts, v in lat_vals:
+                y = bottom - max(0.0, min(1.0, v / lat_max)) * plot_h
+                flat.extend((x_of(ts), y))
+            c.create_line(*flat, fill=BLUE, width=1.4, tag="latency")
+        elif lat_vals:
+            ts, v = lat_vals[0]
+            y = bottom - max(0.0, min(1.0, v / lat_max)) * plot_h
+            c.create_oval(x_of(ts) - 2, y - 2, x_of(ts) + 2, y + 2,
+                          fill=BLUE, outline=BLUE)
+
+        # error markers — red vertical ticks on increases
+        prev_errors = None
+        new_errors = 0
+        for s in samples:
+            try:
+                errs = int(s.get("errors") or 0)
+                ts = float(s.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if prev_errors is not None and errs > prev_errors:
+                delta = errs - prev_errors
+                new_errors += delta
+                x = x_of(ts)
+                c.create_line(x, top, x, bottom, fill=ERROR, width=1.2)
+            prev_errors = errs
+
+        last = samples[-1]
+        cov_last = last.get("coverage")
+        cov_s = f"{float(cov_last):.0f}%" if cov_last is not None else "—"
+        lat_last = lat_vals[-1][1] if lat_vals else None
+        lat_s = fmt_ms(lat_last) if lat_last is not None else "—"
+        legend = f"синий — поиск ({lat_s}), макс {fmt_ms(lat_max)} · зелёный — покрытие ({cov_s})"
+        if new_errors:
+            legend += f" · красный — ошибки (+{new_errors})"
+        self.hist_info_var.set(
+            f"{self.hist_range_var.get()} · точек {len(samples)} · {legend}"
+        )
+
     def _render_workspaces(self, items) -> None:
         clean: list[dict] = []
         if isinstance(items, list):
             for item in items:
                 if isinstance(item, dict) and item.get("key"):
                     clean.append(item)
-        keys = [str(item["key"]) for item in clean]
+        self._ws_items_last = list(clean)
+        needle = self._ws_filter.strip().casefold()
+        if needle:
+            visible = [
+                it for it in clean
+                if needle in str(it.get("name") or "").casefold()
+                or needle in str(it.get("workspace") or "").casefold()
+            ]
+        else:
+            visible = clean
+        keys = [str(item["key"]) for item in visible]
         orphans = [it for it in clean if it.get("orphan")]
         ws_title = f"WORKSPACE ({len(clean)})" if clean else "WORKSPACE"
+        if needle:
+            ws_title += f" · фильтр {len(visible)}/{len(clean)}"
         if orphans:
             orphan_bytes = sum(int(it.get("index_bytes") or 0) for it in orphans)
             ws_title += f" · ⚠ очистка: {len(orphans)} ({fmt_bytes(orphan_bytes)})"
@@ -2232,12 +1174,15 @@ class MonitorApp:
                     pass
             self._ws_rows.clear()
             self._ws_order = keys
-            if not clean:
+            if not visible:
                 if self._ws_empty_lbl is None:
                     self._ws_empty_lbl = tk.Label(
                         self.ws_list_frame, text="индексы не найдены",
                         bg=CARD, fg=MUTED, font=self.f_small, anchor="w",
                     )
+                self._ws_empty_lbl.config(
+                    text="ничего не найдено" if needle else "индексы не найдены"
+                )
                 self._ws_empty_lbl.pack(fill="x")
             else:
                 if self._ws_empty_lbl is not None:
@@ -2286,7 +1231,7 @@ class MonitorApp:
                     self._ws_rows[key] = row
             self.root.after_idle(self._fit_ws_canvas)
 
-        for item in clean:
+        for item in visible:
             key = str(item["key"])
             row = self._ws_rows.get(key)
             if row is None:
@@ -2348,6 +1293,8 @@ class MonitorApp:
             if action == "show":
                 self.show_window()
             elif action == "refresh":
+                if self._paused:
+                    self._toggle_pause()
                 self.collector_thread.refresh()
             elif action == "exit":
                 self.quit_app()
@@ -2433,7 +1380,44 @@ class MonitorApp:
             chk = {}
         issues = chk.get("issues") if isinstance(chk.get("issues"), list) else []
         checked = bool(chk.get("checked"))
-        if issues:
+        doctor = chk.get("doctor") if isinstance(chk.get("doctor"), dict) else None
+        if doctor:
+            verdict = str(doctor.get("verdict") or "WARN")
+            d_ok = int(doctor.get("ok") or 0)
+            d_warn = int(doctor.get("warn") or 0)
+            d_fail = int(doctor.get("fail") or 0)
+            d_checks = doctor.get("checks") if isinstance(doctor.get("checks"), list) else []
+            problems: list[str] = []
+            for c in d_checks:
+                if not isinstance(c, dict):
+                    continue
+                st = str(c.get("status") or "")
+                if st == "OK":
+                    continue
+                line = f"⚠ [{st}] {c.get('name')}: {c.get('detail')}"
+                hint = c.get("hint")
+                if hint:
+                    line += f" — {hint}"
+                problems.append(line)
+            problems.extend("⚠ " + str(i) for i in issues)
+            header = (
+                f"rag_doctor: {verdict} · {d_ok} OK · "
+                f"{d_warn} WARN · {d_fail} FAIL"
+            )
+            if problems:
+                self.v_checks.set("\n".join(["⚠ " + header] + problems))
+                self.checks_lbl.config(fg=ERROR if verdict == "FAIL" else WARN)
+            else:
+                exp = chk.get("expected") if isinstance(chk.get("expected"), dict) else {}
+                embed_name = exp.get("embed_name") or "—"
+                rr_name = exp.get("rerank_name") or "—"
+                rr_part = f" + {rr_name}" if exp.get("rerank_enabled", True) else " (без реранкера)"
+                self.v_checks.set(
+                    f"✓ {header}\n"
+                    f"✓ всё согласовано: {embed_name}{rr_part}"
+                )
+                self.checks_lbl.config(fg=ACCENT)
+        elif issues:
             self.v_checks.set("\n".join("⚠ " + str(i) for i in issues))
             self.checks_lbl.config(fg=WARN)
         elif checked:
@@ -2446,6 +1430,7 @@ class MonitorApp:
         else:
             self.v_checks.set("—")
             self.checks_lbl.config(fg=MUTED)
+        self._checks_lines = self.v_checks.get().splitlines()
 
         if isinstance(proc, dict):
             mem = float(proc.get("mem_mb") or 0.0)
@@ -2621,6 +1606,9 @@ class MonitorApp:
             self._last_tip = tip
             self.tray.update_tip(tip)
 
+        self._handle_alerts(snap)
+        self._maybe_draw_history(snap)
+
     # -- window / tray lifecycle -----------------------------------------
 
     def _on_unmap(self, event) -> None:
@@ -2747,6 +1735,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="напечатать один снимок статистики в JSON и выйти",
     )
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        help="с --once: записать снимок в историю монитора",
+    )
     return parser.parse_args(argv)
 
 
@@ -2768,6 +1761,8 @@ def main(argv: list[str] | None = None) -> int:
             workspace, interval=interval, projects_root=projects_root
         )
         snap = collector.collect(force_health=True)
+        if args.record:
+            HistoryStore().record(snap, force=True)
         print(json.dumps(snap, ensure_ascii=False, indent=2))
         return 0
 
@@ -2783,7 +1778,8 @@ def main(argv: list[str] | None = None) -> int:
         workspace, interval=interval, projects_root=projects_root
     )
     out_q: queue.Queue = queue.Queue(maxsize=8)
-    collector_thread = CollectorThread(collector, interval, out_q)
+    history = HistoryStore()
+    collector_thread = CollectorThread(collector, interval, out_q, history=history)
     collector_thread.start()
 
     events_q: queue.Queue = queue.Queue()
@@ -2794,7 +1790,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = MonitorApp(
         root, collector, collector_thread, tray, events_q, out_q,
-        workspace, interval, tray_ready,
+        workspace, interval, tray_ready, history=history,
     )
     if args.start_hidden and tray_ready:
         app._hidden = True

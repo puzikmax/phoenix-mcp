@@ -140,6 +140,36 @@ class DoctorTests(unittest.TestCase):
         out = self._run(server)
         self.assertIn("[OK] engine.log", out)
 
+    def test_shared_engine_health_checks(self) -> None:
+        ok = doctor.check_engine_health(True, {"pid": 1, "model": "m", "dim": 8})
+        self.assertEqual(ok["status"], doctor.OK)
+        warn = doctor.check_engine_health(True, None, None)
+        self.assertEqual(warn["status"], doctor.WARN)
+        fail = doctor.check_engine_health(True, None, "boom")
+        self.assertEqual(fail["status"], doctor.FAIL)
+        disabled = doctor.check_embeddings(False)
+        self.assertEqual(len(disabled), 1)
+        self.assertEqual(disabled[0]["status"], doctor.OK)
+        self.assertEqual(disabled[0]["name"], "embeddings")
+
+    def test_shared_embed_storage_and_summary(self) -> None:
+        checks = doctor.check_embed_storage(5, 10, False, "vectors.bin", 0)
+        self.assertEqual([c["status"] for c in checks], [doctor.WARN, doctor.WARN])
+        summary = doctor.summarize(checks)
+        self.assertEqual(summary, {"verdict": "WARN", "ok": 0, "warn": 2, "fail": 0})
+        full = doctor.check_embed_storage(10, 10, True, "vectors.bin", 123)
+        self.assertEqual([c["status"] for c in full], [doctor.OK, doctor.OK])
+
+    def test_shared_index_check(self) -> None:
+        ok = doctor.check_index(self.index_path, {"files": 2, "chunks": 7})
+        self.assertEqual(ok["status"], doctor.OK)
+        self.assertIn("files=2 chunks=7", ok["detail"])
+        unreadable = doctor.check_index(self.index_path, None)
+        self.assertEqual(unreadable["status"], doctor.WARN)
+        missing = doctor.check_index(self.base / "nope.sqlite", None)
+        self.assertEqual(missing["status"], doctor.WARN)
+        self.assertIn("not indexed yet", missing["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

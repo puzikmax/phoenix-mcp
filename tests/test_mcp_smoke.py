@@ -139,13 +139,23 @@ class McpSmokeTest(unittest.TestCase):
 
         tools = proc.request("tools/list")
         names = [t["name"] for t in tools["result"]["tools"]]
-        self.assertEqual(names, ["rag_search", "rag_index", "rag_status"])
+        self.assertEqual(
+            names,
+            ["rag_search", "rag_index", "rag_status", "rag_read", "rag_doctor", "rag_cleanup"],
+        )
         for t in tools["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")
         search_tool = next(t for t in tools["result"]["tools"] if t["name"] == "rag_search")
         extra_schema = search_tool["inputSchema"]["properties"]["extra_workspaces"]
         self.assertEqual(extra_schema["type"], "array")
         self.assertEqual(extra_schema["items"], {"type": "string"})
+        search_props = search_tool["inputSchema"]["properties"]
+        self.assertEqual(search_props["mode"]["enum"], ["hybrid", "lexical", "semantic"])
+        self.assertEqual(search_props["min_score"]["type"], "number")
+        self.assertEqual(search_props["glob"]["type"], "string")
+        self.assertEqual(search_props["max_chars"]["type"], "integer")
+        read_tool = next(t for t in tools["result"]["tools"] if t["name"] == "rag_read")
+        self.assertEqual(read_tool["inputSchema"]["required"], ["path"])
 
         # Status works immediately (before indexing finishes).
         status = proc.request("tools/call", {"name": "rag_status", "arguments": {}})
@@ -182,6 +192,56 @@ class McpSmokeTest(unittest.TestCase):
         res = proc.request("tools/call", {"name": "rag_search", "arguments": {"query": "loadModelRegistry"}})
         text = res["result"]["content"][0]["text"]
         self.assertIn("src/helper.py", text, text)
+
+        # Stage 3.1: new rag_search parameters.
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_search", "arguments": {"query": "weight budget", "mode": "lexical"}},
+        )
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("BM25 lexical", res["result"]["content"][0]["text"])
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_search", "arguments": {"query": "weight budget", "glob": "src/*.md"}},
+        )
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("src/kernel_notes.md", res["result"]["content"][0]["text"])
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_search", "arguments": {"query": "weight budget", "max_chars": 40}},
+        )
+        self.assertFalse(res["result"]["isError"])
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_search", "arguments": {"query": "weight", "min_score": 0.5}},
+        )
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("min_score ignored", res["result"]["content"][0]["text"])
+
+        # Stage 3.3: rag_read — full file, line range, containment, binary refusal.
+        res = proc.request("tools/call", {"name": "rag_read", "arguments": {"path": "src/helper.py"}})
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("def loadModelRegistry():", res["result"]["content"][0]["text"])
+        res = proc.request(
+            "tools/call",
+            {"name": "rag_read", "arguments": {"path": "src/helper.py", "start": 1, "end": 1}},
+        )
+        self.assertIn("1: def loadModelRegistry():", res["result"]["content"][0]["text"])
+        res = proc.request("tools/call", {"name": "rag_read", "arguments": {"path": "../outside.txt"}})
+        self.assertTrue(res["result"]["isError"])
+        self.assertIn("outside the workspace", res["result"]["content"][0]["text"])
+        (ws / "src" / "blob.dat").write_bytes(b"abc\x00def\x00")
+        res = proc.request("tools/call", {"name": "rag_read", "arguments": {"path": "src/blob.dat"}})
+        self.assertTrue(res["result"]["isError"])
+        self.assertIn("binary file", res["result"]["content"][0]["text"])
+
+        # Stage 3.5/3.6: doctor checklist and cleanup dry-run (nothing deleted).
+        res = proc.request("tools/call", {"name": "rag_doctor", "arguments": {}})
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("rag_doctor:", res["result"]["content"][0]["text"])
+        res = proc.request("tools/call", {"name": "rag_cleanup", "arguments": {}})
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("rag_cleanup:", res["result"]["content"][0]["text"])
 
         # Tool error is reported with isError=true, server stays alive.
         res = proc.request("tools/call", {"name": "rag_search", "arguments": {"query": ""}})

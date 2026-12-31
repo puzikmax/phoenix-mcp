@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import config
+from . import config, ignore
 from .chunker import Chunk, chunk_text, language_for
 from .store import Store
 
@@ -108,6 +108,7 @@ class Indexer(threading.Thread):
         self.store = store
         self.root = root
         self._on_change = on_change
+        self._ignore = ignore.IgnoreRules(root)
         self._cond = threading.Condition()
         self._scan_lock = threading.Lock()
         self._live_lock = threading.Lock()
@@ -149,6 +150,21 @@ class Indexer(threading.Thread):
         with self._cond:
             self._stop_flag = True
             self._cond.notify_all()
+
+    def reset_for_rebuild(self) -> None:
+        """Delete all indexed rows and the vectors sidecar (`rag_index rebuild=true`).
+
+        The database file and the server keep running; the next forced scan
+        rebuilds everything from scratch.
+        """
+        with self._scan_lock:
+            self.store.reset()
+            try:
+                sidecar = config.vectors_path(self.root)
+                if sidecar.exists():
+                    sidecar.unlink()
+            except OSError:
+                pass
 
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
@@ -282,6 +298,7 @@ class Indexer(threading.Thread):
         changed_done = False
         try:
             out["checked"] = True
+            self._ignore.refresh()
             changed_paths = _git_status_changed(
                 self.root, config.live_reindex_timeout_ms() / 1000.0
             )
@@ -311,6 +328,7 @@ class Indexer(threading.Thread):
                 if (
                     st is None
                     or not _rel_allowed(rel)
+                    or self._ignore.ignored(rel)
                     or st.st_size <= 0
                     or st.st_size > config.MAX_FILE_BYTES
                 ):
@@ -356,13 +374,14 @@ class Indexer(threading.Thread):
         return out
 
     def _list_files(self) -> list[str]:
+        self._ignore.refresh()
         files = _git_ls_files(self.root)
         if files is None:
             files = _walk_files(self.root)
         out: list[str] = []
         for rel in files:
             rel = rel.replace("\\", "/")
-            if not _rel_allowed(rel):
+            if not _rel_allowed(rel) or self._ignore.ignored(rel):
                 continue
             full = self.root / rel
             try:

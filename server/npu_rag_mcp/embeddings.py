@@ -224,6 +224,20 @@ class EmbeddingService:
         except Exception:
             pass
 
+    def reset(self) -> None:
+        """Drop in-memory vector state after a store rebuild (sidecar deleted).
+
+        The next state load re-reads the (now empty) meta, and the background
+        worker rebuilds the sidecar from scratch.
+        """
+        with self._lock:
+            self._vectors = {}
+            self._model_name = ""
+            self._dim = 0
+            self._meta_version = 0
+            self._meta_count = 0
+            self._state_loaded = False
+
     # -- state helpers ----------------------------------------------------
 
     def _set_meta_locked(self, model: str, dim: int, count: int) -> None:

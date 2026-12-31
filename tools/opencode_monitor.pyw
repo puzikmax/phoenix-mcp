@@ -238,6 +238,40 @@ def expected_models() -> dict:
     }
 
 
+def npuignore_info(workspace: Path) -> dict:
+    """Read-only summary of `.npuignore` (active rules + mtime)."""
+    path = Path(workspace) / ".npuignore"
+    info = {
+        "present": False,
+        "path": str(path),
+        "rules": 0,
+        "mtime": None,
+        "stale": False,
+        "error": None,
+    }
+    try:
+        st = path.stat()
+    except OSError:
+        return info
+    if not path.is_file():
+        return info
+    info["present"] = True
+    info["mtime"] = st.st_mtime
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+    rules = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        rules += 1
+    info["rules"] = rules
+    return info
+
+
 # ---------------------------------------------------------------------------
 # Windows process sampling (ctypes, no external packages)
 # ---------------------------------------------------------------------------
@@ -708,6 +742,7 @@ class IndexMonitor:
         info = {
             "present": False,
             "workspace": str(self.workspace),
+            "index_dir": str(self.index_dir),
             "files": 0,
             "chunks": 0,
             "source_bytes": 0,
@@ -722,7 +757,12 @@ class IndexMonitor:
             "rerank_cache_last_hit": None,
             "db_bytes": 0,
             "vectors_bytes": 0,
+            "dir_bytes": 0,
             "updated_at": None,
+            "scan_finished_at": None,
+            "npuignore": npuignore_info(self.workspace),
+            "empty": False,
+            "rebuild_hint": False,
             "error": None,
         }
         if not self.db_path.exists():
@@ -776,6 +816,12 @@ class IndexMonitor:
                     pass
             if stamps:
                 info["updated_at"] = max(stamps)
+            try:
+                scan_ts = float(meta.get("last_scan_finished_at", "") or 0)
+                if scan_ts > 0:
+                    info["scan_finished_at"] = scan_ts
+            except ValueError:
+                pass
         except Exception as exc:  # noqa: BLE001
             info["error"] = f"{type(exc).__name__}: {exc}"
         if self.vec_path.exists():
@@ -786,6 +832,25 @@ class IndexMonitor:
             hdr = self._read_vec_header(self.vec_path)
             if hdr:
                 info["vec_dim"], info["vectors"] = hdr
+        try:
+            if self.index_dir.is_dir():
+                info["dir_bytes"] = sum(
+                    f.stat().st_size
+                    for f in self.index_dir.rglob("*")
+                    if f.is_file()
+                )
+        except OSError:
+            pass
+        ign = info["npuignore"]
+        if ign.get("present") and not ign.get("error"):
+            scan_ts = info.get("scan_finished_at")
+            ign["stale"] = bool(
+                scan_ts and ign.get("mtime")
+                and float(ign["mtime"]) > float(scan_ts) + 0.001
+            )
+        empty = bool(info["present"]) and info["files"] == 0 and info["chunks"] == 0
+        info["empty"] = empty
+        info["rebuild_hint"] = bool(empty and info.get("scan_finished_at"))
         return info
 
     def get(self) -> dict:
@@ -820,6 +885,7 @@ class Collector:
         self.log = EngineLogMonitor(self.home / "engine.log")
         self.index = IndexMonitor(workspace, self.home)
         initial_key = workspace_key(workspace)
+        self._primary_key: str = initial_key
         self._selected_key: str = initial_key
         self._monitors: dict[str, IndexMonitor] = {initial_key: self.index}
         self._last_discovery = 0.0
@@ -939,6 +1005,13 @@ class Collector:
                 coverage = None
             else:
                 coverage = 100.0 * int(vectors) / chunks
+            ws_raw = str(info.get("workspace") or "")
+            try:
+                ws_exists = bool(ws_raw) and Path(ws_raw).is_dir()
+            except OSError:
+                ws_exists = False
+            orphan = bool(info.get("present")) and not ws_exists and key != self._primary_key
+            ign = info.get("npuignore") if isinstance(info.get("npuignore"), dict) else {}
             warn = False
             if info.get("present"):
                 if info.get("error"):
@@ -957,9 +1030,11 @@ class Collector:
                             warn = True
                     except (TypeError, ValueError):
                         pass
+            if orphan or ign.get("stale") or info.get("empty"):
+                warn = True
             items.append({
                 "key": key,
-                "workspace": str(info.get("workspace") or ""),
+                "workspace": ws_raw,
                 "name": names[key],
                 "files": files,
                 "chunks": chunks,
@@ -968,7 +1043,12 @@ class Collector:
                 "embed_model": str(info.get("embed_model") or ""),
                 "embed_dim": info.get("vec_dim") or info.get("embed_dim"),
                 "updated_at": info.get("updated_at"),
+                "scan_finished_at": info.get("scan_finished_at"),
                 "present": bool(info.get("present")),
+                "orphan": orphan,
+                "empty": bool(info.get("empty")),
+                "index_bytes": int(info.get("dir_bytes") or 0),
+                "npuignore": ign,
                 "warn": warn,
                 "selected": key == self._selected_key,
             })
@@ -998,7 +1078,10 @@ class Collector:
 
     @staticmethod
     def _config_checks(
-        health: dict | None, index_info: dict | None, state: str
+        health: dict | None,
+        index_info: dict | None,
+        state: str,
+        orphan: bool = False,
     ) -> dict:
         exp = expected_models()
         issues: list[str] = []
@@ -1070,6 +1153,46 @@ class Collector:
                         )
                 except (TypeError, ValueError):
                     pass
+            if orphan:
+                issues.append(
+                    "индекс осиротевший (workspace не найден) — "
+                    "удалите: rag_cleanup confirm=true"
+                )
+            chunks_n = int(index_info.get("chunks") or 0)
+            vectors_n = index_info.get("vectors")
+            if chunks_n > 0 and vectors_n is None:
+                issues.append(
+                    f"индекс: нет vectors.bin при {chunks_n} чанках — "
+                    "дождитесь бэкфилла или запустите rag_index (rebuild)"
+                )
+            elif chunks_n > 0 and vectors_n is not None:
+                try:
+                    if int(vectors_n) < chunks_n:
+                        issues.append(
+                            f"индекс: покрытие векторов {int(vectors_n)}/{chunks_n} — "
+                            "бэкфилл не завершён"
+                        )
+                except (TypeError, ValueError):
+                    pass
+            if index_info.get("empty") and not orphan:
+                if index_info.get("rebuild_hint"):
+                    issues.append(
+                        "индекс пуст после сброса — идёт rebuild/скан; "
+                        "проверьте rag_status"
+                    )
+                else:
+                    issues.append(
+                        "индекс пуст — идёт первичный скан или нечего индексировать"
+                    )
+            ign = index_info.get("npuignore")
+            if isinstance(ign, dict) and ign.get("present"):
+                if ign.get("error"):
+                    issues.append(f".npuignore: ошибка чтения ({ign['error']})")
+                elif ign.get("stale"):
+                    issues.append(
+                        ".npuignore изменён после индексации — запустите "
+                        "rag_index (force), чтобы убрать игнорируемые файлы из индекса"
+                    )
         if state in ("busy", "starting") and not health:
             checked = False
         return {
@@ -1147,7 +1270,27 @@ class Collector:
         total_cpu = sum(total_cpu_vals) if total_cpu_vals else None
 
         log_info = self.log.snapshot()
-        checks = self._config_checks(health_data, index_info, state)
+        selected_item = next(
+            (it for it in workspaces if it.get("key") == self._selected_key), None
+        )
+        orphan_selected = bool(selected_item.get("orphan")) if selected_item else False
+        orphan_items = [it for it in workspaces if it.get("orphan")]
+        cleanup = {
+            "count": len(orphan_items),
+            "bytes": sum(int(it.get("index_bytes") or 0) for it in orphan_items),
+            "indexes": [
+                {
+                    "key": it["key"],
+                    "name": it.get("name"),
+                    "workspace": it.get("workspace"),
+                    "bytes": int(it.get("index_bytes") or 0),
+                }
+                for it in orphan_items
+            ],
+        }
+        checks = self._config_checks(
+            health_data, index_info, state, orphan=orphan_selected
+        )
         return {
             "ts": time.time(),
             "state": state,
@@ -1163,6 +1306,7 @@ class Collector:
             "total_cpu_pct": total_cpu,
             "index": index_info,
             "workspaces": workspaces,
+            "cleanup": cleanup,
             "selected_workspace": str(index_info.get("workspace") or self.workspace),
             "log": log_info,
             "url": self.url,
@@ -1208,6 +1352,7 @@ class CollectorThread(threading.Thread):
                     "total_cpu_pct": None,
                     "index": {"present": False},
                     "workspaces": [],
+                    "cleanup": {"count": 0, "bytes": 0, "indexes": []},
                     "selected_workspace": str(self.collector.workspace),
                     "log": {"stats": {}, "last_request": None, "last_event": None},
                     "url": self.collector.url,
@@ -1894,6 +2039,7 @@ class MonitorApp:
         self.v_idx_size = tk.StringVar(value="—")
         self.v_idx_model = tk.StringVar(value="—")
         self.v_idx_cache = tk.StringVar(value="—")
+        self.v_idx_ignore = tk.StringVar(value="—")
         self.v_idx_updated = tk.StringVar(value="—")
         self._kv_row(idx, "Путь", self.v_idx_path, self.f_small)
         self._kv_row(idx, "Файлы", self.v_idx_counts)
@@ -1901,6 +2047,7 @@ class MonitorApp:
         self._kv_row(idx, "Размер", self.v_idx_size, self.f_base)
         self._kv_row(idx, "Embed", self.v_idx_model)
         self._kv_row(idx, "Кэш реранка", self.v_idx_cache)
+        self._kv_row(idx, ".npuignore", self.v_idx_ignore, self.f_small)
         self._kv_row(idx, "Обновлён", self.v_idx_updated, self.f_base)
 
         # Requests card
@@ -1908,7 +2055,7 @@ class MonitorApp:
         table = tk.Frame(req, bg=CARD)
         table.pack(fill="x")
         headers = [
-            ("", 8, "w"), ("запр", 6, "e"), ("ср.", 8, "e"),
+            ("", 8, "w"), ("запр", 6, "e"), ("ошиб", 5, "e"), ("ср.", 8, "e"),
             ("p50", 8, "e"), ("p90", 8, "e"), ("p99", 8, "e"),
             ("посл", 8, "e"), ("NPU", 8, "e"), ("тренд", 13, "w"),
         ]
@@ -2070,7 +2217,12 @@ class MonitorApp:
                 if isinstance(item, dict) and item.get("key"):
                     clean.append(item)
         keys = [str(item["key"]) for item in clean]
-        self.ws_title.set(f"WORKSPACE ({len(clean)})" if clean else "WORKSPACE")
+        orphans = [it for it in clean if it.get("orphan")]
+        ws_title = f"WORKSPACE ({len(clean)})" if clean else "WORKSPACE"
+        if orphans:
+            orphan_bytes = sum(int(it.get("index_bytes") or 0) for it in orphans)
+            ws_title += f" · ⚠ очистка: {len(orphans)} ({fmt_bytes(orphan_bytes)})"
+        self.ws_title.set(ws_title)
 
         if keys != self._ws_order:
             for row in self._ws_rows.values():
@@ -2143,8 +2295,13 @@ class MonitorApp:
             row["selected"] = selected
             present = bool(item.get("present", True))
             name = clip_middle(str(item.get("name") or "?"), 26)
-            if not present:
+            if item.get("orphan"):
+                size_s = fmt_bytes(int(item.get("index_bytes") or 0))
+                text = f"{name}  осиротевший · {size_s}"
+            elif not present:
                 text = f"{name}  не индексирован"
+            elif item.get("empty"):
+                text = f"{name}  пуст · rebuild/скан"
             else:
                 files_n = int(item.get("files") or 0)
                 chunks_n = int(item.get("chunks") or 0)
@@ -2320,10 +2477,28 @@ class MonitorApp:
         sel_name = Path(sel_ws).name or sel_ws
         self.idx_title.set(f"ИНДЕКС · {sel_name}")
         self.v_idx_path.set(clip_middle(sel_ws, 68))
+        ign = idx.get("npuignore") if isinstance(idx.get("npuignore"), dict) else {}
+        if ign.get("present"):
+            ign_text = f"{int(ign.get('rules') or 0)} правил"
+            if ign.get("mtime"):
+                ign_text += " · изменён " + fmt_ts(ign.get("mtime"))
+            if ign.get("error"):
+                ign_text += " · ошибка: " + str(ign.get("error"))
+            elif ign.get("stale"):
+                ign_text += " · ⚠ изменён после индексации — нужен rag_index"
+            self.v_idx_ignore.set(ign_text)
+        elif idx.get("workspace"):
+            self.v_idx_ignore.set("нет")
+        else:
+            self.v_idx_ignore.set("—")
         if idx.get("present"):
             files_n = int(idx.get("files") or 0)
             chunks_n = int(idx.get("chunks") or 0)
-            self.v_idx_counts.set(f"{files_n} файлов · {chunks_n} чанков")
+            if idx.get("empty"):
+                suffix = "rebuild/скан…" if idx.get("rebuild_hint") else "первичный скан/пусто"
+                self.v_idx_counts.set(f"{files_n} файлов · {chunks_n} чанков · {suffix}")
+            else:
+                self.v_idx_counts.set(f"{files_n} файлов · {chunks_n} чанков")
             vectors_n = idx.get("vectors")
             if vectors_n is None:
                 self.v_idx_vectors.set("нет vectors.bin")
@@ -2374,16 +2549,18 @@ class MonitorApp:
             st = stats.get(kind) if isinstance(stats.get(kind), dict) else {}
             req_n = int(st.get("requests") or 0)
             vals[0].set(str(req_n) if req_n else "—")
+            err_n = int(st.get("errors") or 0)
+            vals[1].set(str(err_n) if err_n else "—")
             ms_count = int(st.get("ms_count") or 0)
             avg_ms = (float(st.get("total_ms") or 0.0) / ms_count) if ms_count else None
-            vals[1].set(fmt_ms(avg_ms))
-            vals[2].set(fmt_ms(st.get("p50_ms")))
-            vals[3].set(fmt_ms(st.get("p90_ms")))
-            vals[4].set(fmt_ms(st.get("p99_ms")))
-            vals[5].set(fmt_ms(st.get("last_ms")))
-            vals[6].set(fmt_ms(st.get("last_npu_ms")))
+            vals[2].set(fmt_ms(avg_ms))
+            vals[3].set(fmt_ms(st.get("p50_ms")))
+            vals[4].set(fmt_ms(st.get("p90_ms")))
+            vals[5].set(fmt_ms(st.get("p99_ms")))
+            vals[6].set(fmt_ms(st.get("last_ms")))
+            vals[7].set(fmt_ms(st.get("last_npu_ms")))
             recent = st.get("recent_ms") if isinstance(st.get("recent_ms"), list) else []
-            vals[7].set(sparkline(recent, 11))
+            vals[8].set(sparkline(recent, 11))
 
         lr = log.get("last_request")
         if isinstance(lr, dict):

@@ -25,6 +25,14 @@ MAX_K = 20
 MAX_TERMS = 12
 SNIPPET_MAX_LINES = 24
 SNIPPET_MAX_CHARS = 1400
+# Stage 3.1: rag_search parameter limits.
+SEARCH_MODES = ("hybrid", "lexical", "semantic")
+MAX_CHARS_LIMIT = 8000  # upper bound for the rag_search max_chars override
+# Stage 3.2: diversity cap — max chunks of one file in the final ranking.
+DIVERSITY_MAX_PER_FILE = 3
+# Stage 3.3: rag_read limits.
+READ_MAX_BYTES = 200_000
+READ_MIN_BYTES = 1024
 # Initial index build wait for the first search (seconds).
 INITIAL_WAIT_SECONDS = float(os.environ.get("NPU_RAG_WAIT_SECONDS", "8"))
 

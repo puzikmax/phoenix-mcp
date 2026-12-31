@@ -3,7 +3,7 @@
 > Локальный RAG для OpenCode: эмбеддинги и реранкер на AMD Phoenix NPU (XDNA1 / AIE2),
 > движок и кернелы — в этом репозитории (`phoenix-mcp`).
 >
-> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.19) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг, кросс-проектный поиск, SmoothQuant-сглаживание активаций Qwen3 и head+tail усечение длинных документов реранкера.
+> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.19) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг, кросс-проектный поиск, SmoothQuant-сглаживание активаций Qwen3 и head+tail усечение длинных документов реранкера, этап 3 (быстрые победы MCP-стороны, 3.1–3.6) закрыт — параметры `rag_search` (`mode`/`min_score`/`glob`/`max_chars`), diversity-кап на файл, `rag_read`, `.npuignore`, `rag_doctor`, `rag_index rebuild` + `rag_cleanup` (153 теста OK).
 > Этап 2.1 реализован: кернел `engine/kernels/gemm_i8_batched.py` (m=64,n=32,k=64) проверен
 > strict-верификацией на всех формах e5-small (M=64/256/512), замеры в `docs/RESULTS.md`.
 > Этап 2.2 (базовая часть) реализован: единый PDI-кернел `engine/kernels/gemm_i8_unified.py`
@@ -72,6 +72,10 @@
 > workspace-метки в `_do_search_multi` (выбор одного workspace, обрезка префикса для BM25 и
 > `/search`). **100 тестов OK**; дальнейшие идеи (AVX-512/attention microkernel, контекст >512,
 > NPU-attention, live-reindex для extra-workspaces) — вне текущего объёма.
+> Этап 3 (план) — быстрые победы на MCP-стороне: параметры `rag_search`
+> (`mode`/`min_score`/`glob`/`max_chars`), diversity-кап на файл, `rag_read`,
+> `.npuignore`, `rag_doctor`, `rag_index rebuild` + `rag_cleanup`
+> (детали — в разделе «Этап 3» ниже).
 
 ## Зафиксированные решения
 
@@ -86,6 +90,8 @@
 | CPU | Матмулы моделей — только на NPU; на хосте токенизация, attention/нормы (в первом движке), квантизация |
 | Векторный поиск | В C++ демоне (`/search`, AVX2-cosine по fp16-матрице); Python MCP остаётся 100% stdlib-only |
 | OpenCode | Локальный MCP stdio, `mcp.servers.npu-rag`, `protocol: "legacy"` |
+| Diversity выдачи (этап 3) | Кап на файл (`DIVERSITY_MAX_PER_FILE=3`); полный MMR отложен |
+| Per-workspace конфиг (этап 3) | Отложен: только `.npuignore`, без `npu-rag.json` |
 
 ## Цели и не-цели
 
@@ -288,6 +294,101 @@ phoenix-mcp/
 - Реранкер подключён как стадия `rag_search`; замеры латентности: индексация (чанк/с), запрос (embed query, BM25, вектор, реранк).
 - Результаты и закрытые гипотезы — в `docs/RESULTS.md` с обязательными квалификаторами (verify-режим, scale mode, форма, тайлинг).
 
+## Этап 3 — быстрые победы (MCP-сторона)
+
+> **Статус:** реализован (3.1–3.6). Все пункты — только Python-сторона MCP
+> (stdlib-only), без изменений C++-движка, кернелов и ABI. Порядок: 3.1 → 3.6,
+> каждый пункт самодостаточен (можно останавливаться после любого).
+
+### 3.1. Параметры `rag_search`
+
+Новые необязательные параметры инструмента (обратная совместимость: по умолчанию
+поведение не меняется):
+
+| Параметр | Значения | Поведение |
+|---|---|---|
+| `mode` | `hybrid` (default) \| `lexical` \| `semantic` | `lexical` — пропустить `embedder.search_vectors` (только BM25); `semantic` — пропустить BM25-кандидаты (в RRF только векторная ветка), реранк без изменений |
+| `min_score` | float 0..1 | отсечка финальных результатов по sigmoid-скорам реранкера; если реранк выключен — `note:` и игнор |
+| `glob` | fnmatch-шаблон | пост-фильтр путей кандидатов поверх `path`-подстроки (без SQL-изменений) |
+| `max_chars` | int | override `SNIPPET_MAX_CHARS` на результат |
+
+Файлы: `mcp.py` (схема `_TOOLS` + парсинг в `tool_search`), `search.py`
+(проброс параметров в `do_search`/`_do_search_multi`), `config.py` (лимиты).
+
+### 3.2. Diversity: кап на файл
+
+Проблема: топ выдачи может состоять из нескольких чанков одного файла.
+Решение: жадный проход по финальному ранжированию (после реранка / в
+lexical-ветке) с капом `DIVERSITY_MAX_PER_FILE = 3` чанков на файл; лишние
+не выбрасываются, а отодвигаются за хвост (если k не заполнен — остаются в
+выдаче). Полный MMR с попарным cosine по sidecar-векторам отложен — кап
+решает основную часть проблемы без новых данных.
+
+Файлы: `search.py`, `config.py`.
+
+### 3.3. `rag_read` — полный текст файла/диапазона
+
+Новый инструмент `rag_read(path, start?, end?, max_bytes?)`: читает файл
+**с диска** (источник истины; индекс может устареть), а не из SQLite.
+Защита: путь строго внутри workspace (`resolve` + `commonpath`),
+бинарь-детект (NUL-байт в первых 8 КБ), лимит `READ_MAX_BYTES` (~200 КБ),
+`errors="replace"`. Закрывает боль «сниппет обрезан, а нужно тело
+функции/файла».
+
+Файлы: `mcp.py` (схема + `tool_read`), `config.py`.
+
+### 3.4. `.npuignore`
+
+Файл в корне workspace, gitignore-синтаксис (комментарии `#`, негация `!`,
+`*`/`**` через fnmatch-трансляцию), stdlib-only матчер; загрузка один раз,
+инвалидация по mtime. Применение: `indexer._rel_allowed` / `_list_files` /
+`refresh_for_search`. `git ls-files` уже уважает `.gitignore` — `.npuignore`
+добавляется поверх. Per-workspace конфиг-файл (`npu-rag.json`) отложен.
+
+Файлы: новый `server/npu_rag_mcp/ignore.py`, правки `indexer.py`.
+
+### 3.5. `rag_doctor` — самодиагностика
+
+Новый read-only инструмент: чек-лист `OK/WARN/FAIL` + подсказки «что
+починить». Проверяет: конфиг (workspace/index/модель/rerank), `GET /health`
+демона, наличие каталогов моделей/кернелов/`tokenizer_helper.py`, python с
+`tokenizers`, статистику индекса, покрытие эмбеддингов, sidecar,
+`engine.lock`, хвост `engine.log` с ошибками, место на диске.
+Переиспользует `embedder.status()` + `engine_client`.
+
+Файлы: новый `server/npu_rag_mcp/doctor.py`, `mcp.py`.
+
+### 3.6. `rebuild` + `rag_cleanup`
+
+- `rag_index` получает параметр `rebuild: bool` — сброс строк
+  `files/chunks/fts` + sidecar (`store.reset()`), затем полный force-скан;
+  без удаления файла БД и перезапуска сервера.
+- `rag_cleanup` — сканирует `%LOCALAPPDATA%\npu-rag\indexes\*` и находит
+  индексы, чей workspace больше не существует; `dry_run=true` по умолчанию,
+  удаление только с явным `confirm: true`.
+
+Файлы: `store.py` (`reset`), `mcp.py`, `config.py`.
+
+### Сквозные изменения
+
+- `INSTRUCTIONS` в `mcp.py` — упомянуть новые инструменты/параметры.
+- Тесты: `test_search_params.py`, `test_diversity.py`, `test_read.py`,
+  `test_npuignore.py`, `test_doctor.py`, `test_cleanup.py` + расширение
+  `test_mcp_smoke.py`.
+- Документация: таблица инструментов и env в `README.md`, статус этапа —
+  по образцу 2.x (план → реализация → тесты).
+
+### Критерии готовности этапа 3
+
+- Все новые параметры/инструменты видны в `tools/list`, работают в smoke-тесте
+  over stdio; поведение по умолчанию не изменилось (регрессия существующих
+  тестов — зелёная).
+- `rag_read` не отдаёт файлы вне workspace и бинарники.
+- `.npuignore` исключает файлы из индексации и live-reindex.
+- `rag_doctor` на живой конфигурации показывает корректный чек-лист.
+- `rag_cleanup` в dry-run ничего не удаляет; с `confirm` удаляет только
+  осиротевшие индексы.
+
 ## Риски и меры
 
 | Риск | Мера |
@@ -322,3 +423,4 @@ phoenix-mcp/
 13. Этап 2.17: кросс-проектный поиск — **сделан** (`rag_search.extra_workspaces`, общий RRF + rerank, preflight model/dim/версии sidecar, метки `[workspace]`; 94 теста OK).
 14. Этап 2.18: SmoothQuant для Qwen3 — **сделан** (`calibrate_qwen3.py`, опциональный `smoothquant.bin`, `/health.smoothquant`, без изменений ABI/BO/скорости NPU; verify_qwen3/verify_reranker PASS, 96 тестов OK; замеры в `docs/RESULTS.md`).
 15. Этап 2.19: head+tail реранкера и path-фильтр по метке workspace — **сделан** (`tokenizer_helper.py`, `_do_search_multi`; 100 тестов OK).
+16. Этап 3: быстрые победы MCP-стороны — **сделан** (3.1 параметры `rag_search` `mode`/`min_score`/`glob`/`max_chars` + fallback semantic→BM25, 3.2 diversity-кап `DIVERSITY_MAX_PER_FILE=3` с переносом излишка в хвост, 3.3 `rag_read` с containment/бинарниками/лимитом 200 КБ, 3.4 `.npuignore` gitignore-синтаксис с удалением игнорируемых файлов из индекса при live-reindex, 3.5 `rag_doctor` read-only чек-лист OK/WARN/FAIL, 3.6 `rag_index rebuild=true` + `rag_cleanup` dry-run/confirm; 153 теста OK).

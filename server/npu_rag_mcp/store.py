@@ -173,6 +173,30 @@ class Store:
             last = self._conn.execute("SELECT MAX(indexed_at) FROM files").fetchone()[0]
         return {"files": int(files), "chunks": int(chunks), "bytes": int(bytes_), "last_indexed_at": last}
 
+    def reset(self) -> None:
+        """Delete all indexed rows (files/chunks/FTS/rerank cache) and embedding meta.
+
+        Used by `rag_index rebuild=true`; the database file itself is kept.
+        Embedding meta keys mirror embeddings.META_* (kept as literals to avoid
+        a circular import).
+        """
+        with self._lock:
+            with self._conn:
+                self._conn.execute("DELETE FROM chunks_fts")
+                self._conn.execute("DELETE FROM chunks")
+                self._conn.execute("DELETE FROM files")
+                self._conn.execute("DELETE FROM rerank_cache")
+                self._conn.execute(
+                    "DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?)",
+                    (
+                        "embed_model",
+                        "embed_dim",
+                        "embed_version",
+                        "embed_count",
+                        "embed_updated_at",
+                    ),
+                )
+
     # -- embeddings support ----------------------------------------------
 
     def all_chunk_ids(self) -> set[int]:

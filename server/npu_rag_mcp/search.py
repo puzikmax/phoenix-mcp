@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import math
 import time
 from dataclasses import dataclass
@@ -261,6 +262,80 @@ def _merge_lexical_lists(
     return merged
 
 
+def _apply_glob(
+    results: list[dict[str, Any]],
+    glob_pattern: str | None,
+    notes: list[str],
+) -> list[dict[str, Any]]:
+    """Post-filter final results by an fnmatch pattern on the chunk path."""
+    if not glob_pattern:
+        return results
+    kept = [r for r in results if fnmatch.fnmatch(str(r.get("path") or ""), glob_pattern)]
+    dropped = len(results) - len(kept)
+    if dropped:
+        notes.append(f'glob "{glob_pattern}" filtered {dropped} result(s)')
+    return kept
+
+
+def _apply_min_score(
+    results: list[dict[str, Any]],
+    min_score: float | None,
+    rerank_info: dict[str, Any] | None,
+    notes: list[str],
+) -> list[dict[str, Any]]:
+    """Cut final results below the reranker sigmoid score; ignore without rerank."""
+    if min_score is None:
+        return results
+    if not rerank_info or not rerank_info.get("applied"):
+        notes.append("min_score ignored: rerank not applied (disabled or unavailable)")
+        return results
+    kept = [
+        r for r in results if float(r.get("rerank_score") or 0.0) >= float(min_score)
+    ]
+    dropped = len(results) - len(kept)
+    if dropped:
+        notes.append(f"min_score={float(min_score):.2f} filtered {dropped} result(s)")
+    return kept
+
+
+def _apply_diversity(
+    results: list[dict[str, Any]],
+    max_per_file: int,
+) -> list[dict[str, Any]]:
+    """Greedy diversity pass: at most `max_per_file` chunks per file up front.
+
+    Excess chunks are deferred to the tail (not dropped), so they still appear
+    when k is not filled by the diversified head.
+    """
+    if max_per_file <= 0 or len(results) <= 1:
+        return results
+    counts: dict[str, int] = {}
+    kept: list[dict[str, Any]] = []
+    deferred: list[dict[str, Any]] = []
+    for r in results:
+        path = str(r.get("path") or "")
+        used = counts.get(path, 0)
+        if used < max_per_file:
+            counts[path] = used + 1
+            kept.append(r)
+        else:
+            deferred.append(r)
+    return kept + deferred
+
+
+def _postprocess_results(
+    results: list[dict[str, Any]],
+    *,
+    glob_pattern: str | None,
+    min_score: float | None,
+    rerank_info: dict[str, Any] | None,
+    notes: list[str],
+) -> list[dict[str, Any]]:
+    results = _apply_glob(results, glob_pattern, notes)
+    results = _apply_min_score(results, min_score, rerank_info, notes)
+    return _apply_diversity(results, config.DIVERSITY_MAX_PER_FILE)
+
+
 def _start_output(header: str, notes: list[str] | None) -> list[str]:
     out = [header]
     for note in notes or ():
@@ -377,13 +452,15 @@ def _format_lexical(
     out: list[str],
     results: list[dict[str, Any]],
     terms: list[str],
+    max_chars: int | None = None,
 ) -> None:
+    limit = config.SNIPPET_MAX_CHARS if max_chars is None else max_chars
     for i, r in enumerate(results, 1):
         ws = f"[{r['workspace']}] " if r.get("workspace") else ""
         sym = f" · {r['symbol']}" if r["symbol"] else ""
         out.append("")
         out.append(f"{i}. {ws}{r['path']}:{r['start_line']}-{r['end_line']}  score={r['score']:.2f}{sym}")
-        snip = _snippet(r["content"], terms, config.SNIPPET_MAX_LINES, config.SNIPPET_MAX_CHARS)
+        snip = _snippet(r["content"], terms, config.SNIPPET_MAX_LINES, limit)
         out.extend("   " + line for line in snip.splitlines())
 
 
@@ -391,6 +468,7 @@ def _format_hybrid(
     out: list[str],
     results: list[dict[str, Any]],
     terms: list[str],
+    max_chars: int | None = None,
 ) -> None:
     for i, r in enumerate(results, 1):
         ws = f"[{r['workspace']}] " if r.get("workspace") else ""
@@ -409,7 +487,8 @@ def _format_hybrid(
         out.append(
             f"{i}. {ws}{r['path']}:{r['start_line']}-{r['end_line']}  score={r['score']:.4f}{tag}{sym}"
         )
-        snip = _snippet(r["content"], terms, config.SNIPPET_MAX_LINES, config.SNIPPET_MAX_CHARS)
+        limit = config.SNIPPET_MAX_CHARS if max_chars is None else max_chars
+        snip = _snippet(r["content"], terms, config.SNIPPET_MAX_LINES, limit)
         out.extend("   " + line for line in snip.splitlines())
 
 
@@ -661,6 +740,10 @@ def _do_search_multi(
     embedder: Any,
     extra_sources: list[WorkspaceSource],
     notes: list[str] | None,
+    mode: str = "hybrid",
+    min_score: float | None = None,
+    glob: str | None = None,
+    max_chars: int | None = None,
 ) -> str:
     all_sources = [
         WorkspaceSource(
@@ -695,24 +778,32 @@ def _do_search_multi(
         source_paths = [path_filter] * len(sources)
     labels_str = ", ".join(labels)
     all_notes = list(notes or [])
+    use_bm25 = mode != "semantic"
+    use_vector = mode != "lexical" and any(s.embedder is not None for s in sources)
     cand_k = (
         min(config.HYBRID_CAND_MAX, max(k * 4, config.HYBRID_CAND_MIN))
-        if any(s.embedder is not None for s in sources)
+        if use_vector
         else k
     )
 
     bm25_lists: list[list[dict[str, Any]]] = []
     match_flags: list[str] = []
-    for i, source in enumerate(sources):
-        bm, mu = _bm25_candidates(source.store, terms, cand_k, source_paths[i])
-        bm25_lists.append(bm)
-        match_flags.append(mu)
+    if use_bm25:
+        for i, source in enumerate(sources):
+            bm, mu = _bm25_candidates(source.store, terms, cand_k, source_paths[i])
+            bm25_lists.append(bm)
+            match_flags.append(mu)
+    else:
+        bm25_lists = [[] for _ in sources]
+        match_flags = ["AND"] * len(sources)
     match_used = "AND+OR" if "AND+OR" in match_flags else "AND"
 
     vecs: list[dict[str, Any]] = []
     any_vec_ok = False
-    primary_identity = _vector_identity(sources[0].embedder)
+    primary_identity = _vector_identity(sources[0].embedder) if use_vector else None
     for i, source in enumerate(sources):
+        if not use_vector:
+            break
         emb = source.embedder
         if emb is None:
             vecs.append(
@@ -842,12 +933,24 @@ def _do_search_multi(
         final_results, rerank_info = _rerank_candidates(
             rerank_embedder, query, rrf_results, k
         )
+        final_results = _postprocess_results(
+            final_results,
+            glob_pattern=glob,
+            min_score=min_score,
+            rerank_info=rerank_info,
+            notes=all_notes,
+        )
         vec_suffix = _multi_vector_suffix(
             [s.embedder for s in sources], vecs, True
         )
         rerank_suffix = _rerank_suffix(rerank_info)
+        mode_label = (
+            "semantic vector RRF"
+            if mode == "semantic"
+            else f"hybrid BM25+vector RRF ({match_used})"
+        )
         header = (
-            f'rag_search "{query}" · {len(final_results)} result(s) · hybrid BM25+vector RRF ({match_used})'
+            f'rag_search "{query}" · {len(final_results)} result(s) · {mode_label}'
             + ws_header
             + (f" · {rerank_suffix}" if rerank_suffix else "")
             + (f" · {vec_suffix}" if vec_suffix else "")
@@ -867,15 +970,32 @@ def _do_search_multi(
                 )
             return "\n".join(lines)
         out = _start_output(header, all_notes)
-        _format_hybrid(out, final_results, terms)
+        _format_hybrid(out, final_results, terms, max_chars)
         return "\n".join(out)
 
+    if mode == "semantic":
+        all_notes.append(
+            "semantic mode: vector search unavailable, fell back to BM25"
+        )
+        if not use_bm25:
+            for i, source in enumerate(sources):
+                bm, mu = _bm25_candidates(source.store, terms, k, source_paths[i])
+                bm25_lists[i] = bm
+                match_flags[i] = mu
+            match_used = "AND+OR" if "AND+OR" in match_flags else "AND"
     tagged_lists: list[list[dict[str, Any]]] = []
     for i, bm in enumerate(bm25_lists):
         tagged_lists.append(
             [dict(r, workspace=labels[i]) for r in bm[:k]]
         )
     results = _merge_lexical_lists(tagged_lists, k)
+    results = _postprocess_results(
+        results,
+        glob_pattern=glob,
+        min_score=min_score,
+        rerank_info=None,
+        notes=all_notes,
+    )
     vec_suffix = _multi_vector_suffix([s.embedder for s in sources], vecs, False)
     header = (
         f'rag_search "{query}" · {len(results)} result(s) · BM25 lexical ({match_used})'
@@ -899,7 +1019,7 @@ def _do_search_multi(
             )
         return "\n".join(lines)
     out = _start_output(header, all_notes)
-    _format_lexical(out, results, terms)
+    _format_lexical(out, results, terms, max_chars)
     return "\n".join(out)
 
 
@@ -912,6 +1032,10 @@ def do_search(
     embedder: Any = None,
     extra_sources: list[WorkspaceSource] | None = None,
     notes: list[str] | None = None,
+    mode: str = "hybrid",
+    min_score: float | None = None,
+    glob: str | None = None,
+    max_chars: int | None = None,
 ) -> str:
     query = (query or "").strip()
     if not query:
@@ -920,6 +1044,22 @@ def do_search(
     terms = query_terms(query)
     if not terms:
         return f'rag_search: no searchable terms in "{query}".'
+
+    mode = str(mode or "hybrid").strip().lower()
+    if mode not in config.SEARCH_MODES:
+        mode = "hybrid"
+    if min_score is not None:
+        try:
+            min_score = max(0.0, min(1.0, float(min_score)))
+        except (TypeError, ValueError):
+            min_score = None
+    if max_chars is not None:
+        try:
+            max_chars = max(1, min(config.MAX_CHARS_LIMIT, int(max_chars)))
+        except (TypeError, ValueError):
+            max_chars = None
+    glob = (glob or "").strip() or None
+    all_notes = list(notes or [])
 
     # Wait briefly for the initial scan so the first call is usually meaningful.
     if not indexer.initial_ready.is_set():
@@ -954,103 +1094,113 @@ def do_search(
             embedder=embedder,
             extra_sources=extra_sources,
             notes=notes,
+            mode=mode,
+            min_score=min_score,
+            glob=glob,
+            max_chars=max_chars,
         )
 
-    cand_k = min(config.HYBRID_CAND_MAX, max(k * 4, config.HYBRID_CAND_MIN)) if embedder else k
-    results = store.search_bm25(terms, k=cand_k, path_filter=path_filter, match="and")
-    match_used = "AND"
-    if len(results) < cand_k and len(terms) > 1:
-        extra = store.search_bm25(terms, k=cand_k, path_filter=path_filter, match="or")
-        seen = {r["id"] for r in results}
-        added = False
-        for r in extra:
-            if r["id"] not in seen and len(results) < cand_k:
-                results.append(r)
-                seen.add(r["id"])
-                added = True
-        if added:
-            match_used = "AND+OR"
+    use_bm25 = mode != "semantic"
+    use_vector = mode != "lexical" and embedder is not None
+    cand_k = (
+        min(config.HYBRID_CAND_MAX, max(k * 4, config.HYBRID_CAND_MIN))
+        if use_vector
+        else k
+    )
+    if use_bm25:
+        results, match_used = _bm25_candidates(store, terms, cand_k, path_filter)
+    else:
+        results, match_used = [], "AND"
 
     st = indexer.snapshot()
-    if embedder is not None:
-        vec: dict[str, Any]
+    vec: dict[str, Any] | None = None
+    if use_vector:
         try:
             vec = embedder.search_vectors(query, k=cand_k, path_filter=path_filter)
         except Exception as exc:  # noqa: BLE001
             vec = {"ok": False, "hits": [], "error": f"{type(exc).__name__}: {exc}", "model": "", "count": 0}
-        if vec.get("ok"):
-            pool_n = _rerank_pool_size(k, results, vec.get("hits") or [])
-            fused = rrf_fuse(results, vec.get("hits") or [], pool_n, config.RRF_K)
-            missing_ids = [e["id"] for e in fused if e["bm25_result"] is None]
-            rows = store.get_chunks_by_ids(missing_ids) if missing_ids else {}
-            rrf_results: list[dict[str, Any]] = []
-            for e in fused:
-                base = e["bm25_result"]
+        if not isinstance(vec, dict):
+            vec = {"ok": False, "hits": [], "error": "malformed vector response", "model": "", "count": 0}
+    if vec is not None and vec.get("ok"):
+        bm25_list = results if use_bm25 else []
+        pool_n = _rerank_pool_size(k, bm25_list, vec.get("hits") or [])
+        fused = rrf_fuse(bm25_list, vec.get("hits") or [], pool_n, config.RRF_K)
+        missing_ids = [e["id"] for e in fused if e["bm25_result"] is None]
+        rows = store.get_chunks_by_ids(missing_ids) if missing_ids else {}
+        rrf_results: list[dict[str, Any]] = []
+        for e in fused:
+            base = e["bm25_result"]
+            if base is None:
+                base = rows.get(e["id"])
                 if base is None:
-                    base = rows.get(e["id"])
-                    if base is None:
-                        continue
-                r = dict(base)
-                r["score"] = e["score"]
-                r["bm25_rank"] = e["bm25_rank"]
-                r["bm25_score"] = e["bm25_score"]
-                r["vector_rank"] = e["vector_rank"]
-                r["vector_score"] = e["vector_score"]
-                rrf_results.append(r)
-            final_results, rerank_info = _rerank_candidates(embedder, query, rrf_results, k)
-            vec_suffix = _vector_suffix(embedder, vec, True)
-            rerank_suffix = _rerank_suffix(rerank_info)
-            header = (
-                f'rag_search "{query}" · {len(final_results)} result(s) · hybrid BM25+vector RRF ({match_used})'
-                + (f" · {rerank_suffix}" if rerank_suffix else "")
-                + (f" · {vec_suffix}" if vec_suffix else "")
-                + (f' · path~"{path_filter}"' if path_filter else "")
-                + f" · {_index_state_line(store, indexer)}"
-            )
-            if not final_results:
-                lines = [header]
-                if st["busy"] or st["pending"]:
-                    lines.append("Index is still being built — try again in a moment, or use rag_status.")
-                else:
-                    lines.append(
-                        "No matches in BM25 or vector candidates. Try rephrasing, fewer terms, "
-                        "or check rag_status (index/embeddings coverage)."
-                    )
-                return "\n".join(lines)
-            out = [header]
-            _format_hybrid(out, final_results, terms)
-            return "\n".join(out)
-        # Vector stage unavailable -> lexical fallback.
-        results = results[:k]
-        vec_suffix = _vector_suffix(embedder, vec, False)
+                    continue
+            r = dict(base)
+            r["score"] = e["score"]
+            r["bm25_rank"] = e["bm25_rank"]
+            r["bm25_score"] = e["bm25_score"]
+            r["vector_rank"] = e["vector_rank"]
+            r["vector_score"] = e["vector_score"]
+            rrf_results.append(r)
+        final_results, rerank_info = _rerank_candidates(embedder, query, rrf_results, k)
+        final_results = _postprocess_results(
+            final_results,
+            glob_pattern=glob,
+            min_score=min_score,
+            rerank_info=rerank_info,
+            notes=all_notes,
+        )
+        vec_suffix = _vector_suffix(embedder, vec, True)
+        rerank_suffix = _rerank_suffix(rerank_info)
+        mode_label = (
+            "semantic vector RRF"
+            if mode == "semantic"
+            else f"hybrid BM25+vector RRF ({match_used})"
+        )
         header = (
-            f'rag_search "{query}" · {len(results)} result(s) · BM25 lexical ({match_used})'
+            f'rag_search "{query}" · {len(final_results)} result(s) · {mode_label}'
+            + (f" · {rerank_suffix}" if rerank_suffix else "")
             + (f" · {vec_suffix}" if vec_suffix else "")
             + (f' · path~"{path_filter}"' if path_filter else "")
             + f" · {_index_state_line(store, indexer)}"
         )
-        if not results:
-            lines = [header]
+        if not final_results:
+            lines = _start_output(header, all_notes)
             if st["busy"] or st["pending"]:
                 lines.append("Index is still being built — try again in a moment, or use rag_status.")
             else:
                 lines.append(
-                    "No lexical matches for terms: " + ", ".join(terms) + ". "
-                    "Try fewer/more specific identifiers, or check rag_status (is the right workspace indexed?)."
+                    "No matches in BM25 or vector candidates. Try rephrasing, fewer terms, "
+                    "or check rag_status (index/embeddings coverage)."
                 )
             return "\n".join(lines)
-        out = [header]
-        _format_lexical(out, results, terms)
+        out = _start_output(header, all_notes)
+        _format_hybrid(out, final_results, terms, max_chars)
         return "\n".join(out)
 
-    # Lexical-only mode (embedder disabled / absent).
+    # Vector stage unavailable (or lexical/semantic fallback) -> BM25 lexical.
+    if mode == "semantic":
+        all_notes.append(
+            "semantic mode: vector search unavailable, fell back to BM25"
+        )
+        if not use_bm25:
+            results, match_used = _bm25_candidates(store, terms, k, path_filter)
+    results = results[:k]
+    results = _postprocess_results(
+        results,
+        glob_pattern=glob,
+        min_score=min_score,
+        rerank_info=None,
+        notes=all_notes,
+    )
+    vec_suffix = _vector_suffix(embedder, vec, False) if vec is not None else ""
     header = (
         f'rag_search "{query}" · {len(results)} result(s) · BM25 lexical ({match_used})'
+        + (f" · {vec_suffix}" if vec_suffix else "")
         + (f' · path~"{path_filter}"' if path_filter else "")
         + f" · {_index_state_line(store, indexer)}"
     )
     if not results:
-        lines = [header]
+        lines = _start_output(header, all_notes)
         if st["busy"] or st["pending"]:
             lines.append("Index is still being built — try again in a moment, or use rag_status.")
         else:
@@ -1059,6 +1209,6 @@ def do_search(
                 "Try fewer/more specific identifiers, or check rag_status (is the right workspace indexed?)."
             )
         return "\n".join(lines)
-    out = [header]
-    _format_lexical(out, results, terms)
+    out = _start_output(header, all_notes)
+    _format_lexical(out, results, terms, max_chars)
     return "\n".join(out)

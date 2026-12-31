@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import time
 import traceback
@@ -23,12 +24,18 @@ INSTRUCTIONS = (
     "at those lines when you need exact context. Search is hybrid: lexical BM25 plus semantic "
     "vectors from the local NPU engine (RRF fusion), then a Qwen3 cross-encoder rerank stage "
     "(top candidates -> top results). It falls back to hybrid RRF or lexical BM25 when the "
-    "reranker/embeddings are unavailable or backfilling. Call rag_index after large changes or "
-    "switching branches, and rag_status to check indexing progress, embedding coverage, "
-    "reranker and engine status. Cross-project questions: pass extra_workspaces (already "
-    "indexed repository paths) to search several workspaces with one shared RRF and rerank; "
-    "results are tagged with [workspace]. The path filter may start with a workspace label "
-    "(e.g. 'other_repo/src/') to restrict the search to that workspace."
+    "reranker/embeddings are unavailable or backfilling. rag_search accepts optional mode "
+    "(hybrid|lexical|semantic), min_score (rerank-score cutoff), glob (fnmatch path filter) and "
+    "max_chars (snippet size) parameters. Use rag_read to fetch the full text of a workspace "
+    "file (or a line range) straight from disk when a snippet is truncated. Call rag_index "
+    "after large changes or switching branches (rebuild=true resets and re-indexes everything), "
+    "rag_status to check indexing progress, embedding coverage, reranker and engine status, and "
+    "rag_doctor for an OK/WARN/FAIL self-diagnostics checklist. rag_cleanup removes orphaned "
+    "workspace indexes (dry-run by default; confirm=true to delete). Cross-project questions: "
+    "pass extra_workspaces (already indexed repository paths) to search several workspaces with "
+    "one shared RRF and rerank; results are tagged with [workspace]. The path filter may start "
+    "with a workspace label (e.g. 'other_repo/src/') to restrict the search to that workspace. "
+    "A .npuignore file in the workspace root (gitignore syntax) excludes files from indexing."
 )
 
 _TOOLS: list[dict[str, Any]] = [
@@ -71,6 +78,42 @@ _TOOLS: list[dict[str, Any]] = [
                         "with the current one (shared RRF + rerank; results tagged [workspace])."
                     ),
                 },
+                "mode": {
+                    "type": "string",
+                    "enum": list(config.SEARCH_MODES),
+                    "default": "hybrid",
+                    "description": (
+                        "hybrid (default): BM25 + vector RRF. lexical: BM25 only (skip the "
+                        "embedding stage). semantic: vector branch only (skip BM25 candidates); "
+                        "falls back to BM25 with a note when vectors are unavailable."
+                    ),
+                },
+                "min_score": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "description": (
+                        "Drop final results whose reranker sigmoid score is below this "
+                        "threshold. Ignored (with a note) when rerank is disabled or "
+                        "unavailable."
+                    ),
+                },
+                "glob": {
+                    "type": "string",
+                    "description": (
+                        "Optional fnmatch pattern post-filter on result paths (e.g. "
+                        "'src/*.py' or 'docs/*.md'), applied on top of the path substring "
+                        "filter."
+                    ),
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": config.MAX_CHARS_LIMIT,
+                    "description": (
+                        f"Override the snippet character limit (default {config.SNIPPET_MAX_CHARS})."
+                    ),
+                },
             },
             "required": ["query"],
         },
@@ -94,6 +137,14 @@ _TOOLS: list[dict[str, Any]] = [
                     "default": False,
                     "description": "Re-index even unchanged files.",
                 },
+                "rebuild": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Reset all indexed rows (files/chunks/FTS) and the vectors sidecar, "
+                        "then run a full force scan. The database file and server are kept."
+                    ),
+                },
             },
         },
     },
@@ -104,6 +155,70 @@ _TOOLS: list[dict[str, Any]] = [
             "coverage (model/dim/vectors), reranker configuration and npu-encoder engine status."
         ),
         "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "rag_read",
+        "description": (
+            "Read the full text of a workspace file (or a line range) straight from disk — the "
+            "source of truth, unlike possibly stale index snippets. Refuses paths outside the "
+            "workspace and binary files (NUL byte in the first 8 KB); files larger than "
+            f"{config.READ_MAX_BYTES} bytes are refused (raise max_bytes up to the same limit)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "File path, relative to the workspace root or absolute inside it.",
+                },
+                "start": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "First line to return (1-based, inclusive). Default: 1.",
+                },
+                "end": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Last line to return (1-based, inclusive). Default: end of file.",
+                },
+                "max_bytes": {
+                    "type": "integer",
+                    "minimum": config.READ_MIN_BYTES,
+                    "maximum": config.READ_MAX_BYTES,
+                    "description": (
+                        f"Refuse files larger than this (default and maximum {config.READ_MAX_BYTES})."
+                    ),
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "rag_doctor",
+        "description": (
+            "Read-only self-diagnostics: OK/WARN/FAIL checklist for the workspace, index, "
+            "embedding model and directories, npu-encoder daemon (/health), tokenizer helper, "
+            "embedding coverage, sidecar, engine.log tail and free disk space, with fix hints."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "rag_cleanup",
+        "description": (
+            "Scan the index data home for orphaned workspace indexes (their workspace path no "
+            "longer exists). Dry-run by default: lists what would be removed. Pass "
+            "confirm=true to actually delete orphaned index directories only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "confirm": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Delete orphaned indexes (default false = dry run).",
+                },
+            },
+        },
     },
 ]
 
@@ -200,6 +315,35 @@ class RAGServer:
         path = args.get("path")
         if path is not None and not isinstance(path, str):
             raise ValueError("'path' must be a string")
+        mode = args.get("mode", "hybrid")
+        if mode is not None and not isinstance(mode, str):
+            raise ValueError("'mode' must be a string")
+        mode = (mode or "hybrid").strip().lower()
+        if mode not in config.SEARCH_MODES:
+            raise ValueError(
+                f"'mode' must be one of: {', '.join(config.SEARCH_MODES)}"
+            )
+        min_score = args.get("min_score")
+        if min_score is not None:
+            try:
+                min_score = float(min_score)
+            except (TypeError, ValueError):
+                raise ValueError("'min_score' must be a number")
+            if not 0.0 <= min_score <= 1.0:
+                raise ValueError("'min_score' must be between 0 and 1")
+        glob = args.get("glob")
+        if glob is not None and not isinstance(glob, str):
+            raise ValueError("'glob' must be a string")
+        max_chars = args.get("max_chars")
+        if max_chars is not None:
+            try:
+                max_chars = int(max_chars)
+            except (TypeError, ValueError):
+                raise ValueError("'max_chars' must be an integer")
+            if max_chars < 1 or max_chars > config.MAX_CHARS_LIMIT:
+                raise ValueError(
+                    f"'max_chars' must be between 1 and {config.MAX_CHARS_LIMIT}"
+                )
         raw_extras = args.get("extra_workspaces")
         extra_args: list[str] = []
         if raw_extras is not None:
@@ -222,6 +366,10 @@ class RAGServer:
                 embedder=self.embedder,
                 extra_sources=sources,
                 notes=notes,
+                mode=mode,
+                min_score=min_score,
+                glob=glob,
+                max_chars=max_chars,
             )
         finally:
             for source in sources:
@@ -238,10 +386,94 @@ class RAGServer:
             if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
                 raise ValueError("'paths' must be an array of strings")
         force = bool(args.get("force", False))
+        rebuild = bool(args.get("rebuild", False))
         self.embedder.activate()
-        self.indexer.trigger(paths=paths, force=force)
+        if rebuild:
+            self.embedder.reset()
+            self.indexer.reset_for_rebuild()
+        self.indexer.trigger(paths=paths, force=force or rebuild)
         scope = "whole workspace" if not paths else ", ".join(paths)
-        return f"rag_index: scheduled ({scope}{', force' if force else ''}). Poll rag_status for progress."
+        flags = ", ".join(
+            flag
+            for flag in (("force" if force else ""), ("rebuild" if rebuild else ""))
+            if flag
+        )
+        return f"rag_index: scheduled ({scope}{', ' + flags if flags else ''}). Poll rag_status for progress."
+
+    def tool_doctor(self) -> str:
+        from . import doctor
+
+        self.embedder.activate()
+        return doctor.run_doctor(self)
+
+    def tool_cleanup(self, args: dict[str, Any]) -> str:
+        confirm = bool(args.get("confirm", False))
+        indexes_root = config.data_home() / "indexes"
+        if not indexes_root.is_dir():
+            return f"rag_cleanup: no index directory at {indexes_root}; nothing to do."
+        current_key = config.workspace_key(self.root)
+        orphans: list[tuple[Path, str]] = []
+        kept = 0
+        for entry in sorted(indexes_root.iterdir()):
+            if not entry.is_dir():
+                continue
+            db = entry / "index.sqlite"
+            workspace = ""
+            if db.is_file():
+                try:
+                    probe = Store(db)
+                    try:
+                        workspace = probe.meta_get("workspace") or ""
+                    finally:
+                        probe.close()
+                except Exception:  # noqa: BLE001
+                    workspace = ""
+            if workspace and Path(workspace).is_dir():
+                kept += 1
+                continue
+            # No readable workspace meta: treat as orphan only when the key is
+            # not the current workspace (never delete the live index).
+            if entry.name == current_key:
+                kept += 1
+                continue
+            orphans.append((entry, workspace))
+        if not orphans:
+            return (
+                f"rag_cleanup: no orphaned indexes ({kept} healthy index dir(s) under "
+                f"{indexes_root})."
+            )
+        total_bytes = 0
+        listing: list[str] = []
+        for path, workspace in orphans:
+            size = 0
+            for f in path.rglob("*"):
+                try:
+                    if f.is_file():
+                        size += f.stat().st_size
+                except OSError:
+                    pass
+            total_bytes += size
+            listing.append(
+                f"  - {path} ({size / (1024 * 1024):.1f} MB)"
+                + (f" · workspace={workspace}" if workspace else " · workspace meta unreadable")
+            )
+        header = (
+            f"rag_cleanup: {len(orphans)} orphaned index dir(s), "
+            f"{total_bytes / (1024 * 1024):.1f} MB total · {'DELETING' if confirm else 'dry run'}"
+        )
+        if not confirm:
+            return "\n".join([header] + listing + ["(pass confirm=true to delete)"])
+        removed = 0
+        errors: list[str] = []
+        for path, _workspace in orphans:
+            try:
+                shutil.rmtree(path)
+                removed += 1
+            except OSError as exc:
+                errors.append(f"  - failed to remove {path}: {type(exc).__name__}: {exc}")
+        out = [f"rag_cleanup: removed {removed}/{len(orphans)} orphaned index dir(s)."]
+        out.extend(errors)
+        return "\n".join(out)
 
     def tool_status(self) -> str:
         self.embedder.activate()
@@ -333,6 +565,77 @@ class RAGServer:
                 lines.append("rerank_engine: not running")
         return "\n".join(lines)
 
+    def tool_read(self, args: dict[str, Any]) -> str:
+        raw = args.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("'path' must be a non-empty string")
+        p = Path(raw.strip()).expanduser()
+        if not p.is_absolute():
+            p = self.root / p
+        try:
+            resolved = p.resolve()
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"cannot resolve path: {type(exc).__name__}: {exc}")
+        try:
+            common = Path(os.path.commonpath([str(self.root), str(resolved)]))
+        except ValueError:
+            raise ValueError(f"path is outside the workspace: {resolved}")
+        if common != self.root:
+            raise ValueError(f"path is outside the workspace: {resolved}")
+        if not resolved.is_file():
+            raise ValueError(f"not a file: {resolved}")
+        max_bytes = args.get("max_bytes")
+        if max_bytes is not None:
+            try:
+                max_bytes = int(max_bytes)
+            except (TypeError, ValueError):
+                raise ValueError("'max_bytes' must be an integer")
+            max_bytes = max(config.READ_MIN_BYTES, min(config.READ_MAX_BYTES, max_bytes))
+        limit = max_bytes if max_bytes is not None else config.READ_MAX_BYTES
+        size = resolved.stat().st_size
+        if size > limit:
+            raise ValueError(
+                f"file too large: {size} bytes > {limit} "
+                f"(max_bytes is capped at {config.READ_MAX_BYTES})"
+            )
+        data = resolved.read_bytes()
+        if b"\x00" in data[:8192]:
+            raise ValueError("binary file (NUL byte in the first 8 KB); refusing to read")
+        text = data.decode("utf-8", errors="replace")
+        lines = text.splitlines()
+        total = len(lines)
+        start = args.get("start")
+        end = args.get("end")
+        if start is not None:
+            try:
+                start = int(start)
+            except (TypeError, ValueError):
+                raise ValueError("'start' must be an integer")
+            start = max(1, min(start, total)) if total else 1
+        else:
+            start = 1
+        if end is not None:
+            try:
+                end = int(end)
+            except (TypeError, ValueError):
+                raise ValueError("'end' must be an integer")
+            end = max(start, min(end, total)) if total else start
+        else:
+            end = total
+        rel = resolved.relative_to(self.root).as_posix()
+        header = f"{rel}:{start}-{end} · {total} lines · {size} bytes"
+        if start == 1 and end == total:
+            header += " · full file"
+        out = [header]
+        if total == 0:
+            out.append("(empty file)")
+            return "\n".join(out)
+        for i in range(start, end + 1):
+            out.append(f"{i}: {lines[i - 1]}")
+        if end < total:
+            out.append(f"... ({total - end} more line(s); pass start/end for another range)")
+        return "\n".join(out)
+
     # -- JSON-RPC ---------------------------------------------------------
 
     def call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -345,6 +648,12 @@ class RAGServer:
                 text, is_error = self.tool_index(args), False
             elif name == "rag_status":
                 text, is_error = self.tool_status(), False
+            elif name == "rag_read":
+                text, is_error = self.tool_read(args), False
+            elif name == "rag_doctor":
+                text, is_error = self.tool_doctor(), False
+            elif name == "rag_cleanup":
+                text, is_error = self.tool_cleanup(args), False
             else:
                 raise ValueError(f"unknown tool: {name}")
         except Exception as exc:  # noqa: BLE001

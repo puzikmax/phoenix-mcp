@@ -102,6 +102,33 @@ class ReadTests(unittest.TestCase):
         out = self.read(self.h, {"path": "ok.txt", "max_bytes": config.READ_MAX_BYTES})
         self.assertIn("bytes", out)
 
+    def test_range_read_from_file_over_limit(self) -> None:
+        # The byte limit applies to the selected range, not to the whole file.
+        big = self.root / "ranged.txt"
+        big.write_text("".join(f"line {i}: {'x' * 40}\n" for i in range(1, 101)), encoding="utf-8")
+        self.assertGreater(big.stat().st_size, config.READ_MIN_BYTES)
+        out = self.read(self.h, {"path": "ranged.txt", "start": 1, "end": 2, "max_bytes": config.READ_MIN_BYTES})
+        self.assertIn("ranged.txt:1-2", out)
+        self.assertIn("1: line 1:", out)
+        self.assertIn("2: line 2:", out)
+        self.assertNotIn("line 3:", out)
+
+    def test_range_too_large_refused(self) -> None:
+        big = self.root / "range-big.txt"
+        big.write_text("".join(f"row {i}: {'q' * 100}\n" for i in range(1, 50)), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            self.read(self.h, {"path": "range-big.txt", "start": 2, "end": 49, "max_bytes": config.READ_MIN_BYTES})
+        self.assertIn("range too large", str(ctx.exception))
+
+    def test_full_file_over_limit_suggests_range(self) -> None:
+        big = self.root / "full-big.txt"
+        big.write_text("hello\n" * (config.READ_MIN_BYTES // 2), encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            self.read(self.h, {"path": "full-big.txt", "max_bytes": config.READ_MIN_BYTES})
+        msg = str(ctx.exception)
+        self.assertIn("file too large", msg)
+        self.assertIn("start/end", msg)
+
     def test_empty_path_refused(self) -> None:
         with self.assertRaises(ValueError):
             self.read(self.h, {"path": "   "})

@@ -29,7 +29,8 @@ INSTRUCTIONS = (
     "reranker/embeddings are unavailable or backfilling. rag_search accepts optional mode "
     "(hybrid|lexical|semantic), min_score (rerank-score cutoff), glob (fnmatch path filter) and "
     "max_chars (snippet size) parameters. Use rag_read to fetch the full text of a workspace "
-    "file (or a line range) straight from disk when a snippet is truncated. rag_outline gives "
+    "file (or a line range; large files can be read in chunks via start/end or max_bytes) "
+    "straight from disk when a snippet is truncated. rag_outline gives "
     "a compact symbol map (classes/functions/headings with line ranges) before reading a file; "
     "rag_related expands a path:line hit with neighboring chunks and similar chunks; rag_diff "
     "lists git changes and files not yet reflected in the index (optionally searching lines "
@@ -169,8 +170,9 @@ _TOOLS: list[dict[str, Any]] = [
         "description": (
             "Read the full text of a workspace file (or a line range) straight from disk — the "
             "source of truth, unlike possibly stale index snippets. Refuses paths outside the "
-            "workspace and binary files (NUL byte in the first 8 KB); files larger than "
-            f"{config.READ_MAX_BYTES} bytes are refused (raise max_bytes up to the same limit)."
+            "workspace and binary files (NUL byte in the first 8 KB); max_bytes limits the "
+            f"returned line range (default and maximum {config.READ_MAX_BYTES} bytes), so "
+            "large files can be read in chunks via start/end."
         ),
         "inputSchema": {
             "type": "object",
@@ -194,7 +196,8 @@ _TOOLS: list[dict[str, Any]] = [
                     "minimum": config.READ_MIN_BYTES,
                     "maximum": config.READ_MAX_BYTES,
                     "description": (
-                        f"Refuse files larger than this (default and maximum {config.READ_MAX_BYTES})."
+                        "Byte limit for the returned line range "
+                        f"(default and maximum {config.READ_MAX_BYTES})."
                     ),
                 },
             },
@@ -833,35 +836,57 @@ class RAGServer:
             max_bytes = max(config.READ_MIN_BYTES, min(config.READ_MAX_BYTES, max_bytes))
         limit = max_bytes if max_bytes is not None else config.READ_MAX_BYTES
         size = resolved.stat().st_size
-        if size > limit:
-            raise ValueError(
-                f"file too large: {size} bytes > {limit} "
-                f"(max_bytes is capped at {config.READ_MAX_BYTES})"
-            )
-        data = resolved.read_bytes()
-        if b"\x00" in data[:8192]:
+        with resolved.open("rb") as fh:
+            head = fh.read(8192)
+        if b"\x00" in head:
             raise ValueError("binary file (NUL byte in the first 8 KB); refusing to read")
-        text = data.decode("utf-8", errors="replace")
-        lines = text.splitlines()
-        total = len(lines)
-        start = args.get("start")
-        end = args.get("end")
-        if start is not None:
+        start_raw = args.get("start")
+        end_raw = args.get("end")
+        full_hint = (
+            f"(pass start/end for a line range; max_bytes is capped at {config.READ_MAX_BYTES})"
+        )
+        if start_raw is None and end_raw is None and size > limit:
+            raise ValueError(f"file too large: {size} bytes > {limit} {full_hint}")
+        # Stream the file in two passes: count lines, then collect only the requested range.
+        total = 0
+        with resolved.open("r", encoding="utf-8", errors="replace", newline=None) as fh:
+            for _ in fh:
+                total += 1
+        if start_raw is not None:
             try:
-                start = int(start)
+                start = int(start_raw)
             except (TypeError, ValueError):
                 raise ValueError("'start' must be an integer")
             start = max(1, min(start, total)) if total else 1
         else:
             start = 1
-        if end is not None:
+        if end_raw is not None:
             try:
-                end = int(end)
+                end = int(end_raw)
             except (TypeError, ValueError):
                 raise ValueError("'end' must be an integer")
             end = max(start, min(end, total)) if total else start
         else:
             end = total
+        if total > 0 and start == 1 and end == total and size > limit:
+            raise ValueError(f"file too large: {size} bytes > {limit} {full_hint}")
+        selected: list[str] = []
+        selected_bytes = 0
+        if total > 0:
+            with resolved.open("r", encoding="utf-8", errors="replace", newline=None) as fh:
+                for idx, line in enumerate(fh, start=1):
+                    if idx < start:
+                        continue
+                    if idx > end:
+                        break
+                    selected_bytes += len(line.encode("utf-8"))
+                    if selected_bytes > limit:
+                        raise ValueError(
+                            f"requested range too large: lines {start}-{end} exceed "
+                            f"{limit} bytes (file {size} bytes; narrow start/end or raise "
+                            f"max_bytes up to {config.READ_MAX_BYTES})"
+                        )
+                    selected.append(line[:-1] if line.endswith("\n") else line)
         rel = resolved.relative_to(self.root).as_posix()
         header = f"{rel}:{start}-{end} · {total} lines · {size} bytes"
         if start == 1 and end == total:
@@ -870,8 +895,8 @@ class RAGServer:
         if total == 0:
             out.append("(empty file)")
             return "\n".join(out)
-        for i in range(start, end + 1):
-            out.append(f"{i}: {lines[i - 1]}")
+        for i, body in enumerate(selected, start=start):
+            out.append(f"{i}: {body}")
         if end < total:
             out.append(f"... ({total - end} more line(s); pass start/end for another range)")
         return "\n".join(out)

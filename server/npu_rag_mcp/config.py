@@ -30,9 +30,19 @@ SEARCH_MODES = ("hybrid", "lexical", "semantic")
 MAX_CHARS_LIMIT = 8000  # upper bound for the rag_search max_chars override
 # Stage 3.2: diversity cap — max chunks of one file in the final ranking.
 DIVERSITY_MAX_PER_FILE = 3
-# Stage 3.3: rag_read limits.
-READ_MAX_BYTES = 200_000
+# Stage 3.3: rag_read limits (the byte limit applies to the returned line range).
 READ_MIN_BYTES = 1024
+
+
+def _env_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except ValueError:
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+READ_MAX_BYTES = _env_int("NPU_RAG_READ_MAX_BYTES", 1_000_000, READ_MIN_BYTES, 50_000_000)
 # Initial index build wait for the first search (seconds).
 INITIAL_WAIT_SECONDS = float(os.environ.get("NPU_RAG_WAIT_SECONDS", "8"))
 

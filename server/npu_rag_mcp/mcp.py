@@ -35,9 +35,11 @@ INSTRUCTIONS = (
     "lists git changes and files not yet reflected in the index (optionally searching lines "
     "only in changed files). Call rag_index "
     "after large changes or switching branches (rebuild=true resets and re-indexes everything), "
-    "rag_status to check indexing progress, embedding coverage, reranker and engine status, and "
-    "rag_doctor for an OK/WARN/FAIL self-diagnostics checklist. rag_cleanup removes orphaned "
-    "workspace indexes (dry-run by default; confirm=true to delete). Cross-project questions: "
+    "rag_status to check indexing progress, embedding coverage, reranker and engine status, "
+    "rag_doctor for an OK/WARN/FAIL self-diagnostics checklist, and rag_stats for cumulative "
+    "token-savings estimates (all_workspaces=true to aggregate across workspaces). rag_cleanup "
+    "removes orphaned workspace indexes (dry-run by default; confirm=true to delete). "
+    "Cross-project questions: "
     "pass extra_workspaces (already indexed repository paths) to search several workspaces with "
     "one shared RRF and rerank; results are tagged with [workspace]. The path filter may start "
     "with a workspace label (e.g. 'other_repo/src/') to restrict the search to that workspace. "
@@ -361,6 +363,30 @@ _TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "rag_stats",
+        "description": (
+            "Report cumulative token-savings estimates from the MCP usage log "
+            "(NPU_RAG_HOME/mcp_usage.jsonl): tool calls, searches and unique files; "
+            "MCP output tokens vs a baseline range (low = top-1 file per search once, "
+            "high = all matched unique files once; files deduplicated across calls), "
+            "saved tokens/percent, period and per-tool breakdown. Read-only estimate "
+            "(~4 chars/token); legacy records without file lists are neutral."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "all_workspaces": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Aggregate across all workspaces in the usage log "
+                        "(default false = current workspace only)."
+                    ),
+                },
+            },
+        },
+    },
 ]
 
 
@@ -592,6 +618,17 @@ class RAGServer:
         self.embedder.activate()
         return doctor.run_doctor(self)
 
+    def tool_stats(self, args: dict[str, Any]) -> str:
+        all_workspaces = bool(args.get("all_workspaces", False))
+        ws_key = None if all_workspaces else config.workspace_key(self.root)
+        us = usage.aggregate_usage(ws_key=ws_key)
+        return usage.format_stats_report(
+            us,
+            workspace=str(self.root),
+            all_workspaces=all_workspaces,
+            log_path=usage.usage_path(),
+        )
+
     def tool_cleanup(self, args: dict[str, Any]) -> str:
         confirm = bool(args.get("confirm", False))
         indexes_root = config.data_home() / "indexes"
@@ -663,15 +700,29 @@ class RAGServer:
                 ws_key=config.workspace_key(self.root)
             )
             if us["calls"]:
-                pct = (
-                    f" ({us['saved_pct']}%)"
-                    if us["saved_pct"] is not None else ""
-                )
+                saved = int(us["saved_tokens"])
+                low_saved = int(us.get("low_saved_tokens", saved))
+                low_base = int(us.get("low_baseline_tokens", us["baseline_tokens"]))
+                base = int(us["baseline_tokens"])
+                if low_saved != saved:
+                    savings_s = f"~{low_saved}..~{saved} tokens"
+                else:
+                    savings_s = f"~{saved} tokens"
+                p1 = us.get("low_saved_pct")
+                p2 = us["saved_pct"]
+                if low_saved != saved and p1 is not None and p2 is not None:
+                    pct = f" ({p1}..{p2}%)"
+                elif p2 is not None:
+                    pct = f" ({p2}%)"
+                else:
+                    pct = ""
+                base_s = f"{low_base}..{base}" if low_base != base else str(base)
                 lines.append(
-                    f"token_savings: ~{us['saved_tokens']} tokens{pct} · "
-                    f"mcp={us['mcp_tokens']} vs baseline={us['baseline_tokens']} · "
+                    f"token_savings: {savings_s}{pct} · "
+                    f"mcp={us['mcp_tokens']} vs baseline={base_s} · "
                     f"calls={us['calls']} · searches={us['searches']} "
-                    "(estimate ~4 chars/token; baseline = full matched files)"
+                    "(estimate ~4 chars/token; files deduplicated; "
+                    "low=top-1 file, high=all matched files)"
                 )
         except Exception:  # noqa: BLE001 - status must never fail on usage stats
             pass
@@ -1010,7 +1061,7 @@ class RAGServer:
     def _record_usage(self, name: str, args: Any, text: str) -> None:
         try:
             roots = self._usage_roots(args)
-            out_chars, base_chars = usage.call_chars(
+            out_chars, base_chars, files = usage.call_usage(
                 name, text, roots, current_workspace=self.root
             )
             usage.record_usage(
@@ -1018,6 +1069,7 @@ class RAGServer:
                 name,
                 out_chars,
                 base_chars,
+                files=files,
             )
         except Exception:  # noqa: BLE001 - stats must never break a tool call
             pass
@@ -1044,6 +1096,8 @@ class RAGServer:
                 text, is_error = self.tool_doctor(), False
             elif name == "rag_cleanup":
                 text, is_error = self.tool_cleanup(args), False
+            elif name == "rag_stats":
+                text, is_error = self.tool_stats(args), False
             else:
                 raise ValueError(f"unknown tool: {name}")
         except Exception as exc:  # noqa: BLE001
@@ -1051,7 +1105,7 @@ class RAGServer:
         if name in (
             "rag_search", "rag_index", "rag_status",
             "rag_read", "rag_outline", "rag_related", "rag_diff",
-            "rag_doctor", "rag_cleanup",
+            "rag_doctor", "rag_cleanup", "rag_stats",
         ):
             self._record_usage(name, args, text)
         return {"content": [{"type": "text", "text": text}], "isError": is_error}

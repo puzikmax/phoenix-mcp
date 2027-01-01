@@ -228,11 +228,32 @@ class StatusOrphanTests(unittest.TestCase):
             "rag_search",
             400,
             4000,
+            files=[("fa", 4000)],
             ts=1.0,
         )
         text = RAGServer.tool_status(self.h)
         self.assertIn("token_savings: ~900 tokens", text)
         self.assertIn("searches=1", text)
+
+    def test_stats_tool_reports_savings(self) -> None:
+        text = RAGServer.tool_stats(self.h, {})
+        self.assertIn("rag_stats:", text)
+        self.assertIn("no tool calls recorded", text)
+        usage.record_usage(
+            config.workspace_key(self.ws), "rag_search", 400, 4000,
+            files=[("fa", 4000)], ts=1.0,
+        )
+        usage.record_usage(
+            "otherkey", "rag_search", 100, 10000,
+            files=[("fb", 10000)], ts=2.0,
+        )
+        text = RAGServer.tool_stats(self.h, {})
+        self.assertIn("calls: 1 · searches: 1", text)
+        self.assertIn("saved: ~900 tokens (90.0%)", text)
+        self.assertIn(f"scope: workspace {self.ws.resolve()}", text)
+        text_all = RAGServer.tool_stats(self.h, {"all_workspaces": True})
+        self.assertIn("scope: all workspaces", text_all)
+        self.assertIn("calls: 2 · searches: 2", text_all)
 
 
 if __name__ == "__main__":

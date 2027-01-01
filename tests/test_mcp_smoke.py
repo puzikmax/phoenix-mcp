@@ -151,6 +151,7 @@ class McpSmokeTest(unittest.TestCase):
                 "rag_diff",
                 "rag_doctor",
                 "rag_cleanup",
+                "rag_stats",
             ],
         )
         for t in tools["result"]["tools"]:
@@ -274,6 +275,19 @@ class McpSmokeTest(unittest.TestCase):
         res = proc.request("tools/call", {"name": "rag_cleanup", "arguments": {}})
         self.assertFalse(res["result"]["isError"])
         self.assertIn("rag_cleanup:", res["result"]["content"][0]["text"])
+
+        # Token-savings stats tool (recorded calls from this session).
+        res = proc.request("tools/call", {"name": "rag_stats", "arguments": {}})
+        self.assertFalse(res["result"]["isError"])
+        stats_text = res["result"]["content"][0]["text"]
+        self.assertIn("rag_stats:", stats_text)
+        self.assertIn("usage_log:", stats_text)
+        self.assertIn("calls:", stats_text)
+        res = proc.request(
+            "tools/call", {"name": "rag_stats", "arguments": {"all_workspaces": True}}
+        )
+        self.assertFalse(res["result"]["isError"])
+        self.assertIn("scope: all workspaces", res["result"]["content"][0]["text"])
 
         # Tool error is reported with isError=true, server stays alive.
         res = proc.request("tools/call", {"name": "rag_search", "arguments": {"query": ""}})

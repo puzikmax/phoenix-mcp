@@ -945,7 +945,8 @@ class MonitorApp:
         self.tokens_lbl.pack(fill="x")
         tk.Label(
             toks,
-            text="≈4 символа = 1 токен · без MCP: чтение найденных файлов целиком",
+            text="≈4 символа = 1 токен · файлы без повторов · "
+            "низ: чтение лучшего файла на запрос, верх: всех найденных целиком",
             bg=CARD, fg=MUTED, font=self.f_small, anchor="w", justify="left",
             wraplength=int(500 * self.scale),
         ).pack(fill="x", pady=(2, 0))
@@ -1693,28 +1694,74 @@ class MonitorApp:
         if not isinstance(us, dict):
             us = {}
         token_calls = int(us.get("calls") or 0)
+        legacy_calls = int(us.get("legacy_calls") or 0)
         if token_calls <= 0:
             self.v_tokens.set(
                 "пока нет данных — статистика копится по вызовам MCP"
             )
             self.tokens_lbl.config(fg=MUTED)
+        elif legacy_calls >= token_calls:
+            self.v_tokens.set(
+                f"пока нет проверяемых данных — {legacy_calls} старых вызовов "
+                "без списка файлов исключены; новые поиски дадут оценку"
+            )
+            self.tokens_lbl.config(fg=MUTED)
         else:
             saved = int(us.get("saved_tokens") or 0)
+            low_saved = int(us.get("low_saved_tokens", saved) or 0)
             mcp_tok = int(us.get("mcp_tokens") or 0)
             base_tok = int(us.get("baseline_tokens") or 0)
+            low_base = int(us.get("low_baseline_tokens", base_tok) or 0)
             searches = int(us.get("searches") or 0)
+            unique_files = int(us.get("unique_files") or 0)
             pct = us.get("saved_pct")
+            low_pct = us.get("low_saved_pct", pct)
             pct_s = f" ({float(pct):.1f}%)" if isinstance(pct, (int, float)) else ""
-            if saved >= 0:
-                head = f"сэкономлено ≈ {fmt_tokens(saved)} токенов{pct_s}"
+            if low_saved == saved:
+                if saved >= 0:
+                    head = f"сэкономлено ≈ {fmt_tokens(saved)} токенов{pct_s}"
+                else:
+                    head = f"перерасход ≈ {fmt_tokens(abs(saved))} токенов{pct_s}"
+            elif low_saved >= 0:
+                if isinstance(pct, (int, float)) and isinstance(low_pct, (int, float)):
+                    pct_range = f" (от {float(low_pct):.1f}% до {float(pct):.1f}%)"
+                else:
+                    pct_range = ""
+                head = (
+                    f"сэкономлено ≈ от {fmt_tokens(low_saved)} до "
+                    f"{fmt_tokens(saved)} токенов{pct_range}"
+                )
+            elif saved >= 0:
+                pct_range = ""
+                if isinstance(pct, (int, float)) and isinstance(low_pct, (int, float)):
+                    pct_range = f" ({float(low_pct):.1f}%..{float(pct):.1f}%)"
+                head = (
+                    f"оценка: от перерасхода ≈ {fmt_tokens(abs(low_saved))} "
+                    f"до экономии ≈ {fmt_tokens(saved)} токенов{pct_range}"
+                )
             else:
-                head = f"перерасход ≈ {fmt_tokens(abs(saved))} токенов{pct_s}"
-            self.v_tokens.set(
-                f"{head} · MCP {fmt_tokens(mcp_tok)} vs без MCP "
-                f"{fmt_tokens(base_tok)} · вызовов {token_calls} "
-                f"(поисков {searches})"
+                head = (
+                    f"перерасход ≈ от {fmt_tokens(abs(low_saved))} "
+                    f"до {fmt_tokens(abs(saved))} токенов{pct_s}"
+                )
+            base_s = (
+                f"{fmt_tokens(low_base)}–{fmt_tokens(base_tok)}"
+                if low_base != base_tok else fmt_tokens(base_tok)
             )
-            self.tokens_lbl.config(fg=ACCENT if saved >= 0 else WARN)
+            files_s = f" · файлов {unique_files}" if unique_files else ""
+            legacy_s = (
+                f" · старых без файлов: {legacy_calls}" if legacy_calls else ""
+            )
+            self.v_tokens.set(
+                f"{head}\nMCP {fmt_tokens(mcp_tok)} vs без MCP {base_s} · "
+                f"вызовов {token_calls} (поисков {searches}){files_s}{legacy_s}"
+            )
+            if low_saved >= 0:
+                self.tokens_lbl.config(fg=ACCENT)
+            elif saved >= 0:
+                self.tokens_lbl.config(fg=TEXT)
+            else:
+                self.tokens_lbl.config(fg=WARN)
 
         # Processes card
         mcp_n = int(snap.get("mcp_count") or 0)

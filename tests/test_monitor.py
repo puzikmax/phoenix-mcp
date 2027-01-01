@@ -245,12 +245,12 @@ class CollectorCleanupTests(unittest.TestCase):
             usage_file.write_text(
                 json.dumps(
                     {"ts": 1.0, "ws": key, "tool": "rag_search",
-                     "out": 400, "base": 4000}
+                     "out": 400, "base": 4000, "files": [["fa", 4000]]}
                 )
                 + "\n"
                 + json.dumps(
                     {"ts": 2.0, "ws": "other", "tool": "rag_search",
-                     "out": 10, "base": 10}
+                     "out": 10, "base": 100, "files": [["fb", 100]]}
                 )
                 + "\n",
                 encoding="utf-8",

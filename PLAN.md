@@ -3,7 +3,7 @@
 > Локальный RAG для OpenCode: эмбеддинги и реранкер на AMD Phoenix NPU (XDNA1 / AIE2),
 > движок и кернелы — в этом репозитории (`phoenix-mcp`).
 >
-> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.19) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг, кросс-проектный поиск, SmoothQuant-сглаживание активаций Qwen3 и head+tail усечение длинных документов реранкера, этап 3 (быстрые победы MCP-стороны, 3.1–3.6) закрыт — параметры `rag_search` (`mode`/`min_score`/`glob`/`max_chars`), diversity-кап на файл, `rag_read`, `.npuignore`, `rag_doctor`, `rag_index rebuild` + `rag_cleanup` (153 теста OK).
+> **Статус:** этап 1 реализован (MCP работает в OpenCode, лексический BM25; см. `README.md`), этап 2 (NPU-движок и MCP-интеграция, этапы 2.1–2.19) закрыт — гибридный поиск, реранк, кэш, live-reindex, структурный чанкинг, кросс-проектный поиск, SmoothQuant-сглаживание активаций Qwen3 и head+tail усечение длинных документов реранкера, этап 3 (быстрые победы MCP-стороны, 3.1–3.6) закрыт — параметры `rag_search` (`mode`/`min_score`/`glob`/`max_chars`), diversity-кап на файл, `rag_read`, `.npuignore`, `rag_doctor`, `rag_index rebuild` + `rag_cleanup` (153 теста на момент закрытия). Сверх плана реализованы навигационные инструменты `rag_outline`/`rag_related`/`rag_diff`, `rag_stats` с учётом экономии токенов по `mcp_usage.jsonl`, адаптивный flush sidecar при бэкфилле, `rag_read.max_bytes` по умолчанию 1 МБ (лимит на выбранный диапазон, `NPU_RAG_READ_MAX_BYTES`) и доработки монитора (история, алерты, оценка экономии; общая логика в `tools/monitor_core.py`) — **201 тест OK**.
 > Этап 2.1 реализован: кернел `engine/kernels/gemm_i8_batched.py` (m=64,n=32,k=64) проверен
 > strict-верификацией на всех формах e5-small (M=64/256/512), замеры в `docs/RESULTS.md`.
 > Этап 2.2 (базовая часть) реализован: единый PDI-кернел `engine/kernels/gemm_i8_unified.py`
@@ -72,10 +72,14 @@
 > workspace-метки в `_do_search_multi` (выбор одного workspace, обрезка префикса для BM25 и
 > `/search`). **100 тестов OK**; дальнейшие идеи (AVX-512/attention microkernel, контекст >512,
 > NPU-attention, live-reindex для extra-workspaces) — вне текущего объёма.
-> Этап 3 (план) — быстрые победы на MCP-стороне: параметры `rag_search`
+> Этап 3 (реализован): быстрые победы на MCP-стороне — параметры `rag_search`
 > (`mode`/`min_score`/`glob`/`max_chars`), diversity-кап на файл, `rag_read`,
-> `.npuignore`, `rag_doctor`, `rag_index rebuild` + `rag_cleanup`
-> (детали — в разделе «Этап 3» ниже).
+> `.npuignore`, `rag_doctor`, `rag_index rebuild` + `rag_cleanup`; сверх плана —
+> `rag_outline`/`rag_related`/`rag_diff`, `rag_stats`, адаптивный flush sidecar,
+> `READ_MAX_BYTES` по умолчанию 1 МБ и доработки монитора (детали — в разделе
+> «Этап 3» ниже). Дальнейшие идеи (AVX-512/attention microkernel, контекст >512,
+> NPU-attention, live-reindex для extra-workspaces, полный MMR, per-workspace
+> `npu-rag.json`) — вне текущего объёма.
 
 ## Зафиксированные решения
 
@@ -276,7 +280,7 @@ phoenix-mcp/
 
 ### Интеграция с MCP (этапы 2.4–2.7, 2.14–2.17 — сделано)
 
-- Векторы хранятся в sidecar `vectors.bin` + метаданные `embed_*` в SQLite `meta`; `rag_index`/скан/первый запрос будят фоновый воркер, который считает эмбеддинги чанков через демон (батчами, с атомарным обновлением sidecar; удалённые чанки прунятся; запись sidecar не чаще раза в 4 батча/~2 с с финальным flush).
+- Векторы хранятся в sidecar `vectors.bin` + метаданные `embed_*` в SQLite `meta`; `rag_index`/скан/первый запрос будят фоновый воркер, который считает эмбеддинги чанков через демон (батчами, с атомарным обновлением sidecar; удалённые чанки прунятся; запись sidecar не чаще раза в 4 батча/~2 с с финальным flush; сверх плана заменено адаптивным flush: ≥16 строк и ~5% новых либо устаревание 60 с).
 - При недоступном демоне индекс остаётся лексическим; эмбеддинги досчитываются позже (retry/backoff), `rag_status` показывает покрытие/фазу/статистику/статус движка.
 - `rag_search`: BM25-кандидаты (AND+OR пул) + векторные кандидаты (через `POST /search` демона, AVX2-cosine по mmap-матрице, для `path`-фильтра k до 256) → RRF (`k=60`) → `POST /rerank` (пул ≥ `max(k,20)`, сортировка по score) → выдача; при сбое/смене модели — лексический fallback, при отсутствии/ошибке реранкера — порядок RRF с причиной в заголовке.
 - Этап 2.14: пары реранка отправляются в порядке «длинная+короткая» для упаковки в M=512; кэш скора читается пакетно до NPU и при уверенном top-1 ранний выход срабатывает без NPU; пул сужается до `min(pool, max(k, 6))` при совпадении BM25#1 и vector#1 с отрывом ≥0.12.
@@ -296,9 +300,10 @@ phoenix-mcp/
 
 ## Этап 3 — быстрые победы (MCP-сторона)
 
-> **Статус:** реализован (3.1–3.6). Все пункты — только Python-сторона MCP
-> (stdlib-only), без изменений C++-движка, кернелов и ABI. Порядок: 3.1 → 3.6,
-> каждый пункт самодостаточен (можно останавливаться после любого).
+> **Статус:** реализован (3.1–3.6) + дополнительные инструменты и улучшения сверх
+> плана (см. ниже). Все пункты — только Python-сторона MCP (stdlib-only), без
+> изменений C++-движка, кернелов и ABI. Порядок: 3.1 → 3.6, каждый пункт
+> самодостаточен (можно останавливаться после любого).
 
 ### 3.1. Параметры `rag_search`
 
@@ -331,8 +336,9 @@ lexical-ветке) с капом `DIVERSITY_MAX_PER_FILE = 3` чанков на
 Новый инструмент `rag_read(path, start?, end?, max_bytes?)`: читает файл
 **с диска** (источник истины; индекс может устареть), а не из SQLite.
 Защита: путь строго внутри workspace (`resolve` + `commonpath`),
-бинарь-детект (NUL-байт в первых 8 КБ), лимит `READ_MAX_BYTES` (~200 КБ),
-`errors="replace"`. Закрывает боль «сниппет обрезан, а нужно тело
+бинарь-детект (NUL-байт в первых 8 КБ), лимит `READ_MAX_BYTES` (по умолчанию
+1 МБ, `NPU_RAG_READ_MAX_BYTES`, 1 КБ..50 МБ; применяется к выбранному диапазону
+строк), `errors="replace"`. Закрывает боль «сниппет обрезан, а нужно тело
 функции/файла».
 
 Файлы: `mcp.py` (схема + `tool_read`), `config.py`.
@@ -389,6 +395,38 @@ lexical-ветке) с капом `DIVERSITY_MAX_PER_FILE = 3` чанков на
 - `rag_cleanup` в dry-run ничего не удаляет; с `confirm` удаляет только
   осиротевшие индексы.
 
+### Дополнительно (сверх плана)
+
+- **Навигационные инструменты** (только Python MCP, без изменений движка):
+  - `rag_outline(path?, glob?, max_files?, max_symbols?)` (`outline.py`) — карта
+    символов файла/каталога/glob на том же детекторе, что и чанкер, с диапазонами
+    `L{start}-{end}`; пропускает бинарники и файлы > 1 МБ;
+  - `rag_related(path, line?, k?, neighbors?, mode?, max_chars?)` (`related.py`) —
+    исходный чанк, соседние чанки того же файла и похожие чанки из индекса
+    (BM25 + опционально векторы → RRF);
+  - `rag_diff(mode?, base?, query?, k?)` (`diff.py`) — git worktree / `git diff`
+    от `base`, расхождение диска с индексом (`new`/`modified`/`deleted`) и
+    опциональный поиск строк только по изменённым файлам.
+- **`rag_stats(all_workspaces?)` + учёт экономии токенов** (`usage.py`,
+  `mcp.py`): вызовы MCP пишутся в `NPU_RAG_HOME/mcp_usage.jsonl`; оценка —
+  диапазон baseline (top-1 файл на поиск … все уникальные найденные файлы с
+  дедупликацией между вызовами), старые записи без списка файлов считаются
+  нейтральными (`legacy_records`). Та же оценка используется в мониторе и строке
+  `token_savings` в `rag_status` (`usage.aggregate_usage`).
+- **Адаптивный flush sidecar при бэкфилле** (`embeddings.py`): запись `vectors.bin`
+  не по жёсткому таймеру, а при росте таблицы (≥16 строк и ~5% новых) либо по
+  устареванию (60 с; для медленной перезаписи порог растёт до ≤~10% времени
+  бэкфилла), плюс обязательный финальный flush перед `idle`/stale-чисткой/стопом.
+- **`rag_read.max_bytes`**: значение по умолчанию поднято до 1 МБ
+  (`NPU_RAG_READ_MAX_BYTES`, 1 КБ..50 МБ), лимит применяется к выбранному
+  диапазону строк, а не ко всему файлу.
+- **Монитор** (`tools/opencode_monitor.pyw`, `tools/monitor_core.py`): карточка
+  оценки экономии токенов, история снимков (1 ч / 24 ч), алерты в трее, общий
+  read-only детектор осиротевших индексов `cleanup.scan_orphans`, сводка
+  `rag_doctor` без `RAGServer`; вся non-GUI логика вынесена в `monitor_core.py`.
+- **Тесты:** `test_navigation.py`, `test_usage.py`, `test_monitor.py`, расширения
+  `test_mcp_smoke.py`/`test_embedding`/`test_cleanup.py`; итого **201 тест OK**.
+
 ## Риски и меры
 
 | Риск | Мера |
@@ -423,4 +461,5 @@ lexical-ветке) с капом `DIVERSITY_MAX_PER_FILE = 3` чанков на
 13. Этап 2.17: кросс-проектный поиск — **сделан** (`rag_search.extra_workspaces`, общий RRF + rerank, preflight model/dim/версии sidecar, метки `[workspace]`; 94 теста OK).
 14. Этап 2.18: SmoothQuant для Qwen3 — **сделан** (`calibrate_qwen3.py`, опциональный `smoothquant.bin`, `/health.smoothquant`, без изменений ABI/BO/скорости NPU; verify_qwen3/verify_reranker PASS, 96 тестов OK; замеры в `docs/RESULTS.md`).
 15. Этап 2.19: head+tail реранкера и path-фильтр по метке workspace — **сделан** (`tokenizer_helper.py`, `_do_search_multi`; 100 тестов OK).
-16. Этап 3: быстрые победы MCP-стороны — **сделан** (3.1 параметры `rag_search` `mode`/`min_score`/`glob`/`max_chars` + fallback semantic→BM25, 3.2 diversity-кап `DIVERSITY_MAX_PER_FILE=3` с переносом излишка в хвост, 3.3 `rag_read` с containment/бинарниками/лимитом 200 КБ, 3.4 `.npuignore` gitignore-синтаксис с удалением игнорируемых файлов из индекса при live-reindex, 3.5 `rag_doctor` read-only чек-лист OK/WARN/FAIL, 3.6 `rag_index rebuild=true` + `rag_cleanup` dry-run/confirm; 153 теста OK).
+16. Этап 3: быстрые победы MCP-стороны — **сделан** (3.1 параметры `rag_search` `mode`/`min_score`/`glob`/`max_chars` + fallback semantic→BM25, 3.2 diversity-кап `DIVERSITY_MAX_PER_FILE=3` с переносом излишка в хвост, 3.3 `rag_read` с containment/бинарниками/лимитом по умолчанию 1 МБ (`NPU_RAG_READ_MAX_BYTES`), 3.4 `.npuignore` gitignore-синтаксис с удалением игнорируемых файлов из индекса при live-reindex, 3.5 `rag_doctor` read-only чек-лист OK/WARN/FAIL, 3.6 `rag_index rebuild=true` + `rag_cleanup` dry-run/confirm; 153 теста на момент закрытия).
+17. Сверх плана: навигационные `rag_outline`/`rag_related`/`rag_diff`, `rag_stats` + `mcp_usage.jsonl`, адаптивный flush sidecar, `rag_read.max_bytes` 1 МБ на диапазон, монитор (история/алерты/экономия токенов, `monitor_core.py`) — **сделано** (201 тест OK).

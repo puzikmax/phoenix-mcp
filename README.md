@@ -102,14 +102,18 @@
   `rag_cleanup` удаляет осиротевшие индексы workspace (по умолчанию dry-run, `confirm=true` —
   удаление); навигационные инструменты `rag_outline` (карта символов файла/каталога/glob),
   `rag_related` (соседние и похожие чанки вокруг `path:line`) и `rag_diff` (git-изменения и
-  расхождение диска с индексом, опциональный поиск только по изменённым файлам); 192 теста OK
-  (2 skipped).
+  расхождение диска с индексом, опциональный поиск только по изменённым файлам); `rag_stats`
+  (оценка экономии токенов по `%LOCALAPPDATA%\npu-rag\mcp_usage.jsonl`, та же оценка в мониторе
+  и строке `token_savings` в `rag_status`); адаптивный flush sidecar при бэкфилле (≥16 строк и
+  ~5% новых либо устаревание 60 с + финальный flush); `rag_read.max_bytes` по умолчанию 1 МБ на
+  выбранный диапазон (`NPU_RAG_READ_MAX_BYTES`); монитор с историей/алертами и оценкой экономии
+  (`tools/monitor_core.py`); 201 тест OK.
 
 ## Структура
 
 ```text
 phoenix-mcp/
-  PLAN.md                      # полный план (этапы 1 и 2, верификация, риски)
+  PLAN.md                      # полный план (этапы 1–3, сверх плана, верификация, риски)
   server/npu_rag_mcp/
     __main__.py                # точка входа MCP stdio
     mcp.py                     # JSON-RPC (legacy): initialize, tools/list, tools/call, extra_workspaces
@@ -127,6 +131,7 @@ phoenix-mcp/
     usage.py                   # примерная оценка экономии токенов по JSONL вызовов MCP
     cleanup.py                 # общий read-only детектор осиротевших индексов
     doctor.py                  # read-only чек-лист OK/WARN/FAIL
+    ignore.py                  # .npuignore: gitignore-совместимый матчер (stdlib-only)
     config.py                  # пути, лимиты, env, реестры моделей (MODEL_SPECS / RERANKER_SPECS)
   server/tokenizer_helper.py   # helper на fastflow Python: tokenizers (embed + rerank-шаблон)
   engine/                      # C++ движок и AIE2-кернелы (этап 2)
@@ -163,6 +168,7 @@ phoenix-mcp/
     tools/bench_mcp_long_chunks.py # пропускная способность бэкфилла на 512-токенных чанках
   tests/                       # unittest: чанкер, индекс/поиск, sidecar/эмбеддинги, rerank, smoke MCP
   tools/opencode_monitor.pyw   # маленькое окно статистики npu-rag с иконкой в трее (stdlib tkinter+ctypes)
+  tools/monitor_core.py        # non-GUI логика монитора: история, алерты, экономия токенов, доктор
   tools/start_rag.py           # поднять/проверить фоновый npu-encoder (Qwen3 + reranker) для лаунчера
   docs/RESULTS.md              # результаты и замеры с квалификаторами
 ```
@@ -347,6 +353,7 @@ python tools\opencode_monitor.pyw --once
 | `NPU_RAG_GIT_STATUS_TIMEOUT_MS` | `80` (5..2000) | таймаут `git status --porcelain -z` при live-reindex, мс |
 | `NPU_RAG_LIVE_REINDEX_COOLDOWN` | `0.5` (0..30) | минимальный интервал между live-reindex проверками, с |
 | `NPU_RAG_LIVE_REINDEX_MAX_FILES` | `3` (1..20) | сколько изменённых файлов обновлять синхронно; больше — будить фоновый воркер |
+| `NPU_RAG_READ_MAX_BYTES` | `1000000` (1024..50000000) | значение по умолчанию и верхняя граница `rag_read.max_bytes` (лимит применяется к выбранному диапазону строк) |
 
 ### Переменные окружения демона/движка
 
@@ -385,7 +392,7 @@ python tools\opencode_monitor.pyw --once
   `CrossEncoder/LogitScore`-каталог для `--model-dir`, а в MCP реестры `MODEL_SPECS` и
   `RERANKER_SPECS` раздельны. Токенный бюджет пары: `NPU_RAG_RERANK_MAX_TOKENS=512` по
   умолчанию (префикс 39 + тело ≤464 + суффикс 9, полный контекст модели); `256` — быстрый
-  режим (~2.2× меньше M=512-групп: 20×256 ≈ 2.5 с против 20×512 ≈ 5.3 с) ценой усечения
+  режим (~2.2× меньше M=512-групп: 20×256 ≈ 1.85 с против 20×512 ≈ 3.98 с после этапа 2.9) ценой усечения
   длинных документов. С этапа 2.19 при обрезке длинного документа под `body_max` (464) или
   bucket-бюджет (256) сохраняются начало и конец чанка (`70%` токенов + разделитель
   `\n...\n` + `30%`), чтобы не терять `return`/выводы в хвосте. С этапа 2.7 (MCP-сторона):
@@ -505,9 +512,10 @@ python tools\opencode_monitor.pyw --once
   512-токенные — ~1.8 chunks/s (e5) / ~3.0 chunks/s (Qwen3 после оптимизации host-части,
   этап 2.5; см. `docs/RESULTS.md`); для первого бэкфилла большого репозитория это минуты,
   поиск при этом доступен сразу (лексический, затем частично гибридный по мере покрытия).
-  Запрос по умолчанию с реранком top-20 занимает ~1.4–1.5 с (top-20 пар на NPU + host;
-  после этапа 2.6 было ~1.7–1.8 с); без реранка (или с `NPU_RAG_RERANK=0`) — ~55 мс на
-  Qwen3-эмбеддинг запроса.
+  Запрос по умолчанию с реранком top-20 на замерах этапа 2.6 занимал ~1.4–1.5 с (MCP
+  roundtrip); после этапа 2.9 host-часть перекрыта NPU (double-buffer pipeline): `/rerank`
+  20×512 ≈ 3.98 с (2.6: 5.33 с; 2.5: 6.52 с), 20×256 ≈ 1.85 с, 20×128 ≈ 0.95 с. Без
+  реранка (или с `NPU_RAG_RERANK=0`) — ~55 мс на Qwen3-эмбеддинг запроса.
 - Пути к исполняемым файлам, кернелам и Python переопределяются переменными
   `NPU_RAG_ENGINE_EXE`, `NPU_RAG_KERNELS_DIR`, `NPU_RAG_TOKENIZER_PYTHON` (см. таблицу выше).
 
@@ -634,7 +642,7 @@ cd <repo>
 & "$HOME\fastflow\Scripts\python.exe" -m unittest discover -s tests -v
 ```
 
-100 тестов:
+201 тест:
 - `tests/test_chunker.py` — нормализация/чанкинг, иерархия символов (Python/indentation,
   C/C++/Allman/operator, JS/TS, Rust, Markdown, многострочные сигнатуры/вызовы, списки
   символов через ` | `), границы блоков;
@@ -676,7 +684,12 @@ cd <repo>
 - `tests/test_doctor.py` — `rag_doctor`: чек-лист OK/WARN/FAIL (workspace, индекс, модель,
   embeddings, engine.log), вердикт-заголовок со счётчиками;
 - `tests/test_cleanup.py` — `rag_cleanup`: dry-run ничего не удаляет, `confirm=true` удаляет
-  только осиротевшие индексы, текущий workspace никогда не удаляется.
+  только осиротевшие индексы, текущий workspace никогда не удаляется;
+- `tests/test_usage.py` — учёт вызовов MCP в `mcp_usage.jsonl`, агрегация по workspace и
+  инструментам, диапазон baseline (top-1 … все уникальные файлы), дедупликация файлов,
+  `legacy_records` и формат отчёта `rag_stats`;
+- `tests/test_monitor.py` — non-GUI логика монитора (`tools/monitor_core.py`): история и
+  алерты, оценка экономии токенов, осиротевшие индексы, сводка `rag_doctor` (без tkinter).
 
 ## Проверено на репозитории `npu`
 
@@ -687,10 +700,10 @@ cd <repo>
 ## Ограничения и что дальше
 
 - Реранкер `Qwen3-Reranker-0.6B` включён по умолчанию (если есть каталог модели) и добавляет
-  к запросу ~1.4–1.5 с (MCP roundtrip; worst case 20 пар × 512 токенов — ~5.3 с: NPU
-  ~3.84 с + host ~1.49 с, после оптимизации этапа 2.6; было ~6.5 с). Для ускорения:
-  `NPU_RAG_RERANK=0` (только RRF), `NPU_RAG_RERANK_TOP` меньше 20 или
-  `NPU_RAG_RERANK_MAX_TOKENS=256` (20×256 ≈ 2.5 с). При отсутствии каталога/ошибке
+  к запросу ~1.4–1.5 с (MCP roundtrip на замерах этапа 2.6; worst case 20 пар × 512 токенов —
+  ~3.98 с после этапа 2.9: NPU ~3.96 с, host скрыт под NPU; в 2.6 было 5.3 с, в 2.5 ~6.5 с).
+  Для ускорения: `NPU_RAG_RERANK=0` (только RRF), `NPU_RAG_RERANK_TOP` меньше 20 или
+  `NPU_RAG_RERANK_MAX_TOKENS=256` (20×256 ≈ 1.85 с после 2.9). При отсутствии каталога/ошибке
   реранкера поиск не ломается — выдача RRF с `rerank unavailable: …` в заголовке.
 - Основной режим — один workspace на процесс MCP; другие уже проиндексированные workspace
   подключаются только явно через `rag_search.extra_workspaces` (до 8; live-reindex для них
@@ -703,8 +716,9 @@ cd <repo>
 - Host-часть (`attention/нормы/эпилоги`) по-прежнему считается на CPU (fp32 + AVX2,
   постоянный `ThreadPool`, `NPU_RAG_THREADS`); после оптимизаций 2.5 и 2.6 long-doc 403
   токена — host ~102 мс / total ~315 мс (было 981/1206 мс), батч 12 mixed — host ~74 мс
-  (было 547 мс). На самых длинных 512-токенных парах реранкера host теперь ~1.49 с на
-  20 пар (было ~2.25 с), attention — крупнейшая host-фаза (~0.83 с). Профилирование —
+  (было 547 мс). С этапа 2.9 multi-group `/rerank` перекрывает host с NPU (20×512: `host_ms`
+  ≈ 0, total ≈ npu ≈ 3.96 с; одиночная 1×512 — total ≈ 272 мс, host ~73 мс), attention
+  остаётся крупнейшей host-фазой (~0.83 с на 20×512), но скрыта под NPU. Профилирование —
   `NPU_RAG_PROFILE=1`.
 - Точность Qwen3 ограничена int8-квантизацией активаций per-row (веса per-channel почти не
   теряют). Без калибровки: embedding cosine 0.968, top-1 совпадает; reranker max |Δlogit|
